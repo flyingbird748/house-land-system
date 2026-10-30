@@ -470,6 +470,12 @@ table.tbl td.act.fxr { padding-left: 12px; padding-right: 12px; }
 .mp-legend .li { display: flex; align-items: center; gap: 5px; font-size: 11.5px; color: var(--text-2); }
 .mp-legend .dot { width: 9px; height: 9px; border-radius: 50%; flex: 0 0 9px; }
 
+/* 台账里与地图点位同色的「房产性质」圆点 */
+.prop-dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 6px; vertical-align: middle; }
+.lst-legend { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 14px; font-size: 11.5px; color: var(--text-2); }
+.lst-legend .li { display: flex; align-items: center; gap: 5px; }
+.lst-legend .dot { width: 8px; height: 8px; border-radius: 50%; }
+
 /* 位置搜索（地图标注页） */
 .mp-sea-box { width: 300px; position: relative; }
 .mp-sea { display: flex; gap: 6px; align-items: center; }
@@ -2826,8 +2832,13 @@ function tagCell(a, c, map) {
 const COL_DEFS = [
   // ---------- 基础信息 ----------
   { k: 'rowNo', t: '行次', g: 'basic', w: 58, type: 'number', right: true, sort: 'rowNo', freeze: true },
-  { k: 'name', t: '资产名称', g: 'basic', w: 250, sort: 'name', freeze: true, cell: (a) => `<div class="ellip link" style="max-width:238px;font-weight:500" data-act="view" data-id="${a.id}" title="${esc(a.name || '')}">${esc(a.name || '未命名资产')}</div>`
-    + (a.sysName ? `<div class="muted" style="font-size:11px;max-width:238px" title="${esc(a.sysName)}">${esc(fmt.cut(a.sysName, 20))}</div>` : '') },
+  // 资产名称：名称前的圆点按「房产性质」着色，与地图点位同色，便于台账与地图对照
+  { k: 'name', t: '资产名称', g: 'basic', w: 250, sort: 'name', freeze: true, cell: (a) => {
+    const pk = propertyKind(a);
+    const dot = `<i class="prop-dot" style="background:${PROP_COLOR[pk]}" title="${esc(PROP_LABEL[pk])}"></i>`;
+    return `<div class="ellip link" style="max-width:238px;font-weight:500" data-act="view" data-id="${a.id}" title="${esc(a.name || '')}">${dot}${esc(a.name || '未命名资产')}</div>`
+      + (a.sysName ? `<div class="muted" style="font-size:11px;max-width:238px" title="${esc(a.sysName)}">${esc(fmt.cut(a.sysName, 20))}</div>` : '');
+  } },
   { k: 'unit', t: '所属单位', g: 'basic', w: 180 },
   { k: 'sysName', t: '资产系统内名称', g: 'basic', w: 200 },
   { k: 'useUnit', t: '使用单位（使用人）', g: 'basic', w: 200 },
@@ -3217,6 +3228,12 @@ function buildToolbar(wrap) {
     Pages.assets.render(wrap.closest('.content') || wrap.parentNode);
   });
   tb.appendChild(rst);
+
+  // 配色图例：与台账圆点、地图点位同一套「房产性质」配色，便于台账与地图对照
+  const lg = h('<div class="lst-legend" style="padding:5px 12px 7px;border-bottom:1px solid var(--line-2)"></div>');
+  lg.innerHTML = '<span class="muted">房产性质配色：</span>'
+    + PROP_KINDS.map((k) => `<span class="li"><span class="dot" style="background:${PROP_COLOR[k]}"></span>${esc(PROP_LABEL[k])}</span>`).join('');
+  wrap.appendChild(lg);
 }
 
 /* ------------------------------ 列设置弹窗 ------------------------------ */
