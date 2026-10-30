@@ -65,6 +65,7 @@ const FIELDS = [
   { key: 'leasedIn', label: '是否租入借入', group: 'usage', type: 'enum', width: 120, options: ['是', '否', '借入', '租入'], importAliases: ['是否租入借入'] },
   { key: 'leaseTerm', label: '租入借入期限', group: 'usage', type: 'text', width: 200, importAliases: ['租入借入期限'] },
   { key: 'leaseRent', label: '租入租金（元）', group: 'usage', type: 'number', width: 130, unit: '元', importAliases: ['租入租金'] },
+  { key: 'historicalIssue', label: '是否历史遗留问题', group: 'usage', type: 'enum', width: 140, options: ['是', '否'], importAliases: ['是否历史遗留问题', '历史遗留问题', '历史遗留'] },
   { key: 'remark', label: '备注', group: 'usage', type: 'textarea', width: 220, importAliases: ['备注'] },
 
   // ---------- 地图标注 ----------

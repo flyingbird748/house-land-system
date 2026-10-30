@@ -9,8 +9,8 @@ Pages.settings = {
   title: '系统设置',
     render(root) {
       clear(root);
-      if (!Session.isSysAdmin()) {
-        root.appendChild(h('<div class="empty"><div class="ic">⛔</div><div>仅系统管理员可访问系统设置</div></div>'));
+      if (!Session.isSysAdmin() && !Session.isUnitAdmin()) {
+        root.appendChild(h('<div class="empty"><div class="ic">⛔</div><div>仅系统管理员或单位管理员可访问</div></div>'));
         return;
       }
       const self = this;
@@ -22,17 +22,23 @@ Pages.settings = {
     let dirty = false;
     let rep = null;           // /api/settings/report 返回
     let repDirty = false;
+    let bkUnits = [];         // 备份范围下拉用的单位列表
 
     /* ---------------- 载入 ---------------- */
+
+    const isAdmin = Session.isSysAdmin();   // 单位管理员只看得到报告参数卡片
 
     async function load() {
       wrap.innerHTML = '<div class="empty">加载中…</div>';
       try {
-        data = await API.get('/api/settings/map');
-        cur = JSON.parse(JSON.stringify(data.map));
-        dirty = false;
+        if (isAdmin) {
+          data = await API.get('/api/settings/map');
+          cur = JSON.parse(JSON.stringify(data.map));
+          dirty = false;
+        }
         rep = await API.get('/api/settings/report').catch(() => null);
         repDirty = false;
+        bkUnits = ((await API.get('/api/units').catch(() => ({}))).rows) || [];
         render();
       } catch (e) {
         wrap.innerHTML = `<div class="empty">${esc(e.message)}</div>`;
@@ -47,12 +53,15 @@ Pages.settings = {
 
     function render() {
       clear(wrap);
-      wrap.appendChild(statusCard());
-      wrap.appendChild(pickerCard());
-      wrap.appendChild(keyCard());
-      wrap.appendChild(viewCard());
-      (data.providers || []).forEach((p) => wrap.appendChild(guideCard(p)));
+      if (isAdmin) {
+        wrap.appendChild(statusCard());
+        wrap.appendChild(pickerCard());
+        wrap.appendChild(keyCard());
+        wrap.appendChild(viewCard());
+        (data.providers || []).forEach((p) => wrap.appendChild(guideCard(p)));
+      }
       if (rep) wrap.appendChild(reportCard());
+      wrap.appendChild(backupCard());
       wrap.appendChild(footerBar());
     }
 
@@ -188,16 +197,68 @@ Pages.settings = {
       return card;
     }
 
-    /** 分析报告参数（台账中没有的口径数据，留空时报告自动推算） */
+    /** 报告参数：系统管理员看各单位汇总（只读），单位管理员编辑本单位 */
     function reportCard() {
+      return rep.mode === 'summary' ? summaryCard() : unitCard();
+    }
+
+    /** 系统管理员：各单位参数汇总（只读） */
+    function summaryCard() {
+      const head = (rep.params || []).map((p) =>
+        `<th style="text-align:right;white-space:nowrap">${esc(p.short || p.label)}${p.unit ? '（' + esc(p.unit) + '）' : ''}</th>`).join('');
+      const rows = (rep.rows || []).map((u) => {
+        const pad = '\u3000'.repeat(Math.min(u.depth || 0, 5));
+        const cells = (rep.params || []).map((p) => {
+          const v = u.values[p.key];
+          const txt = (v === '' || v === undefined || v === null)
+            ? '<span class="muted">\u2014</span>' : esc(String(v));
+          return `<td class="mono" style="text-align:right">${txt}</td>`;
+        }).join('');
+        const tail = u.virtual ? ' <span class="muted" style="font-size:11px">（台账单位，未登记）</span>' : '';
+        return `<tr><td>${pad}${esc(u.name)}${tail}</td>${cells}</tr>`;
+      }).join('');
+      const tCells = (rep.params || []).map((p) => {
+        const t = rep.totals[p.key];
+        const txt = (t === null || t === undefined || t === '')
+          ? '<span class="muted">未设置</span>' : `<b>${esc(String(t))}</b>`;
+        return `<td class="mono" style="text-align:right">${txt}</td>`;
+      }).join('');
       const card = h(`<div class="card">
-        <div class="card-h"><h3>分析报告参数</h3><div class="spacer"></div>
-          <span class="muted" style="font-size:11.5px">留空时由报告引擎自动推算</span>
+        <div class="card-h"><h3>分析报告参数（汇总）</h3><div class="spacer"></div>
+          <span class="muted" style="font-size:11.5px">只读 · 由各单位分别维护后自动汇总</span>
         </div>
         <div class="card-b">
           <div class="set-note">
             报告里的「编制干部职工人数 / 现有干部职工人数 / 内设科室数 / 税务所数」在资产台账中并不存在，
-            需按人事口径维护；<b>留空</b>时报告会按各自的兜底规则自动推算（见首页「分析报告 → 替代规则」）。
+            由<b>各单位</b>按人事口径自行维护；此处是<b>各单位数值相加的汇总</b>（截止日期取各单位中最晚的一个），
+            <b>只读，不可修改</b>。某参数各单位都未填写时显示「未设置」，报告会按兜底规则自动推算
+            （规则见首页「分析报告 → 替代规则」）。
+          </div>
+          <div class="tbl-wrap" style="margin-top:10px">
+            <table class="tbl">
+              <thead><tr><th style="min-width:200px">单位</th>${head}</tr></thead>
+              <tbody>
+                ${rows || '<tr><td colspan="99" class="muted">尚未建立单位</td></tr>'}
+                <tr style="background:#f8fafd"><td><b>合计</b>（${rep.setCount || 0} / ${rep.unitCount || 0} 个单位已填）</td>${tCells}</tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>`);
+      return card;
+    }
+
+    /** 单位管理员：维护本单位参数 */
+    function unitCard() {
+      const card = h(`<div class="card">
+        <div class="card-h"><h3>分析报告参数 · ${esc(rep.unitName || '本单位')}</h3><div class="spacer"></div>
+          <span class="muted" style="font-size:11.5px">仅本单位可见；留空时由报告引擎自动推算</span>
+        </div>
+        <div class="card-b">
+          <div class="set-note">
+            这里填的是<b>本单位</b>的口径数据（编制人数、现有干部职工、内设科室、税务所、报告截止日期）。
+            系统管理员在系统设置里看到的是各单位数值的<b>汇总</b>；留空的项不影响汇总，
+            只是本单位该参数不参与相加（全部单位都留空时报告按兜底规则推算）。
           </div>
           <div class="set-row" style="flex-wrap:wrap;gap:10px 14px;margin-top:10px" id="rp-row"></div>
         </div>
@@ -205,9 +266,10 @@ Pages.settings = {
       const row = $('#rp-row', card);
       (rep.params || []).forEach((p) => {
         const v = rep.values[p.key];
+        const empty = v === '' || v === undefined || v === null;
         const f = h(`<div class="field" style="min-width:200px;flex:1">
           <label>${esc(p.label)}${p.unit ? '（' + esc(p.unit) + '）' : ''}</label>
-          <input class="inp mono" data-rp="${esc(p.key)}" value="${v === '' || v === undefined || v === null ? '' : esc(String(v))}"
+          <input class="inp mono" data-rp="${esc(p.key)}" value="${empty ? '' : esc(String(v))}"
             placeholder="留空自动推算" ${p.key === 'asOf' ? '' : 'inputmode="numeric"'}>
           <div class="muted" style="font-size:11px;line-height:1.7;margin-top:5px">
             ${esc(p.hint || '')}<br>兜底：${esc(p.fallback || '')}
@@ -258,6 +320,144 @@ Pages.settings = {
       return card;
     }
 
+    /** 数据备份与恢复：备份本单位及下级单位，或从备份文件恢复 */
+    function backupCard() {
+      const card = h(`<div class="card">
+        <div class="card-h"><h3>数据备份与恢复</h3><div class="spacer"></div>
+          <span class="muted" style="font-size:11.5px">按单位范围备份 · 可整库</span>
+        </div>
+        <div class="card-b">
+          <div class="set-note">
+            备份内容为：<b>资产台账</b>（含地图标注的坐标与轮廓）、<b>房产图片元信息</b>、<b>单位信息</b>、
+            <b>用户信息与密码</b>、<b>分析报告参数</b>${isAdmin ? '、<b>地图服务配置</b>' : ''}。
+            <br>${isAdmin
+    ? '系统管理员可备份<b>任意单位</b>或<b>整库</b>；'
+    : '单位管理员可备份<b>本单位及全部下级单位</b>；'}选中上级单位时自动带上它的全部下级。
+            房产图片的<b>二进制文件不进备份包</b>，整机迁移时需另行拷贝 <span class="mono">data/images/</span> 目录。
+          </div>
+
+          <div class="set-row" style="align-items:flex-end;gap:10px;margin-top:12px;flex-wrap:wrap">
+            <div class="field" style="min-width:240px;flex:1">
+              <label>备份范围</label>
+              <select class="inp" id="bk-unit"></select>
+            </div>
+            <button class="btn pri sm" id="bk-dl">下载备份文件</button>
+          </div>
+
+          <div class="set-note" style="margin-top:14px">
+            <b>恢复</b>：选中备份文件后点「开始恢复」。
+            <br>· <b>合并</b>（推荐）：按编号覆盖写入，范围内现有而备份里没有的数据<b>保留</b>；
+            <br>· <b>覆盖</b>：先清空范围内现有的资产 / 图片 / 用户 / 报告参数再写入（<b>单位只更新不删除</b>）。
+            <br>恢复后用户可用备份时的<b>原密码</b>登录。非系统管理员只能恢复本单位及下级单位的数据。
+          </div>
+          <div class="set-row" style="align-items:flex-end;gap:10px;margin-top:10px;flex-wrap:wrap">
+            <input type="file" id="bk-file" accept="application/json,.json" style="display:none">
+            <button class="btn sm" id="bk-pick">选择备份文件</button>
+            <div class="field" style="min-width:230px">
+              <label>恢复方式</label>
+              <select class="inp" id="bk-mode">
+                <option value="merge">合并（保留现有数据，按编号覆盖）</option>
+                <option value="replace">覆盖（先清空范围内现有数据）</option>
+              </select>
+            </div>
+            <button class="btn sm" id="bk-run" disabled>开始恢复</button>
+          </div>
+          <div class="muted" id="bk-info" style="font-size:11.5px;line-height:1.8;margin-top:8px">尚未选择备份文件</div>
+        </div>
+      </div>`);
+
+      const sel = $('#bk-unit', card);
+      const info = $('#bk-info', card);
+      const runBtn = $('#bk-run', card);
+      let payload = null;
+
+      const fillUnits = () => {
+        clear(sel);
+        if (isAdmin) sel.appendChild(h('<option value="__all__">全部单位（整库）</option>'));
+        (bkUnits || []).forEach((u) => {
+          sel.appendChild(h(`<option value="${esc(u.name)}">${esc(u.path || u.name)}</option>`));
+        });
+        if (!isAdmin && Session.user && Session.user.unit) sel.value = Session.user.unit;
+      };
+      fillUnits();
+
+      on($('#bk-dl', card), 'click', async () => {
+        const v = sel.value;
+        const label = (sel.options[sel.selectedIndex] || {}).textContent || '备份';
+        try {
+          await downloadAuth('/api/backup?unit=' + encodeURIComponent(v),
+            `backup-${String(label).replace(/[\\/:*?"<>|\s]+/g, '')}-${new Date().toISOString().slice(0, 10).replace(/-/g, '')}.json`);
+          toast('备份文件已下载', 'ok');
+        } catch (e) { toast(e.message, 'err'); }
+      });
+
+      on($('#bk-pick', card), 'click', () => { $('#bk-file', card).click(); });
+
+      on($('#bk-file', card), 'change', async function () {
+        const f = this.files && this.files[0];
+        if (!f) return;
+        try {
+          const txt = await f.text();
+          const j = JSON.parse(txt);
+          if (!j || j.format !== 'estate-backup') throw new Error('这不是本系统的备份文件（缺少格式标识）');
+          payload = j;
+          const c = j.counts || {};
+          const kb = (f.size / 1024).toFixed(f.size > 1024 * 1024 ? 0 : 1);
+          info.innerHTML = [
+            `文件：<b>${esc(f.name)}</b>（${kb} KB）`,
+            `备份时间：${esc(String(j.exportedAt || '').slice(0, 19).replace('T', ' '))}　导出人：${esc(j.exportedBy || '（未知）')}`,
+            `范围：<b>${esc((j.scope && (j.scope.label || j.scope.unit)) || '全部单位')}</b>`,
+            `资产 <b>${c.assets || 0}</b> 条　图片 <b>${c.images || 0}</b> 条　单位 <b>${c.units || 0}</b> 个`
+              + `　用户 <b>${c.users || 0}</b> 个　报告参数 <b>${c.reportParams || 0}</b> 项`
+              + (c.map ? '　地图配置 <b>有</b>' : ''),
+          ].join('<br>');
+          runBtn.disabled = false;
+        } catch (e) {
+          payload = null;
+          runBtn.disabled = true;
+          info.innerHTML = `<span style="color:var(--danger)">${esc(e.message)}</span>`;
+        }
+      });
+
+      on(runBtn, 'click', async () => {
+        if (!payload) return;
+        const mode = $('#bk-mode', card).value;
+        const c = payload.counts || {};
+        const scopeTxt = (payload.scope && (payload.scope.label || payload.scope.unit)) || '全部单位';
+        const yes = await confirmDlg(
+          `即将用该备份文件<b>${mode === 'replace' ? '覆盖' : '合并'}</b>当前数据：<br>`
+          + `备份范围「${esc(scopeTxt)}」，含资产 ${c.assets || 0} 条、单位 ${c.units || 0} 个、用户 ${c.users || 0} 个。<br>`
+          + (mode === 'replace'
+            ? '<b style="color:var(--danger)">覆盖模式会先清空该范围内现有的资产、图片、用户与报告参数，且不可撤销。</b><br>'
+            : '合并模式会按编号覆盖同名数据，其余现有数据保留。<br>')
+          + '确定继续吗？',
+          '恢复数据'
+        );
+        if (!yes) return;
+        runBtn.disabled = true;
+        runBtn.textContent = '恢复中…';
+        try {
+          const r = await API.post('/api/restore', { payload, mode });
+          toast('恢复完成：' + r.summary, 'ok');
+          info.innerHTML = `<span style="color:var(--ok)">恢复完成：${esc(r.summary)}</span>`
+            + ((r.notes || []).length ? `<br>${esc((r.notes || []).join('；'))}` : '');
+          payload = null;
+          $('#bk-file', card).value = '';
+          // 单位可能变了：刷新左侧单位树与各板块口径
+          await Scope.refresh().catch(() => {});
+          bkUnits = ((await API.get('/api/units').catch(() => ({}))).rows) || [];
+          fillUnits();
+        } catch (e) {
+          toast(e.message, 'err');
+          info.innerHTML = `<span style="color:var(--danger)">${esc(e.message)}</span>`;
+        } finally {
+          runBtn.textContent = '开始恢复';
+        }
+      });
+
+      return card;
+    }
+
     /** 底部保存栏 */
     function footerBar() {
       const bar = h(`<div class="set-foot">
@@ -275,19 +475,23 @@ Pages.settings = {
       sync();
       on($('#st-save', bar), 'click', async () => {
         try {
-          const r = await API.put('/api/settings/map', { provider: cur.provider, keys: cur.keys, center: cur.center });
-          cur = JSON.parse(JSON.stringify(r.map));
-          data.map = r.map;
-          dirty = false;
-          await Geo.config(true); // 让地图页立即拿到新配置
+          let savedMap = false;
+          if (isAdmin && dirty) {
+            const r = await API.put('/api/settings/map', { provider: cur.provider, keys: cur.keys, center: cur.center });
+            cur = JSON.parse(JSON.stringify(r.map));
+            data.map = r.map;
+            dirty = false;
+            savedMap = true;
+            await Geo.config(true); // 让地图页立即拿到新配置
+          }
           if (rep && repDirty) {
-            const patch = {};
+            const patch = { unit: rep.unitKey || '' };
             (rep.params || []).forEach((p) => { patch[p.key] = rep.values[p.key]; });
             const r2 = await API.put('/api/settings/report', patch);
             rep.values = r2.values;
             repDirty = false;
           }
-          toast('已保存，重新进入地图页面即可生效', 'ok');
+          toast(savedMap ? '已保存，重新进入地图页面即可生效' : '已保存', 'ok');
           render();
         } catch (e) { toast(e.message, 'err'); }
       });

@@ -189,6 +189,7 @@ function treeRows(nameFilter) {
     return {
       id: u.id,
       name: u.name,
+      shortName: u.shortName || u.short_name || '',
       code: u.code || '',
       sort: u.sort || 0,
       parent: hasParent ? u.parent : '',

@@ -13,6 +13,16 @@ const db = require('./mysql.js');
 const time = require('./time.js');
 const schema = require('./schema.js');
 
+/**
+ * 延迟加载 org.js：org → orgcache → repo 存在循环依赖，
+ * 若在模块顶层 require，orgcache 拿到的会是本模块尚未填充的 exports（空对象）。
+ */
+let _org = null;
+function orgLib() {
+  if (!_org) _org = require('./org.js');
+  return _org;
+}
+
 /* ------------------------------ 列清单 ------------------------------ */
 
 /** assets 表全部列（snake_case），写入时按此白名单取值 */
@@ -25,11 +35,12 @@ const ASSET_COLUMNS = [
   'area', 'office_area', 'per_capita_area', 'actual_staff', 'approved_staff', 'temp_staff',
   'original_value', 'use_date', 'acquire_date', 'age', 'overhauled', 'overhaul_date', 'overhaul_amount',
   'idle_long', 'idle_stage', 'rented_out', 'rent_term', 'rent_income',
-  'leased_in', 'lease_term', 'lease_rent', 'remark',
+  'leased_in', 'lease_term', 'lease_rent',
+  'historical_issue', 'remark',
   'lng', 'lat', 'polygon', 'geo_address', 'geo_at', 'geo_by',
 ];
 
-const UNIT_COLUMNS = ['id', 'name', 'code', 'parent', 'sort', 'created_at'];
+const UNIT_COLUMNS = ['id', 'name', 'short_name', 'code', 'parent', 'sort', 'created_at'];
 const USER_COLUMNS = ['id', 'username', 'name', 'role', 'unit', 'unit_id', 'salt', 'hash', 'disabled', 'created_at', 'last_login_at'];
 const IMAGE_COLUMNS = ['id', 'asset_id', 'name', 'label', 'file', 'mime', 'size', 'w', 'h', 'uploaded_at', 'uploaded_by'];
 const LOG_COLUMNS = ['id', 'ts', 'user', 'username', 'unit', 'action', 'target', 'detail'];
@@ -111,11 +122,23 @@ function buildWhere(q, unitScope) {
   eq('hasTitle', 'has_title');
   eq('purpose', 'purpose');
 
-  // 单位过滤（含下级单位，unitMode=exact 时只匹配本单位）
+  // 单位过滤：默认「本单位 + 全部下级」汇总（点选上级单位时自动带上所有下级）；
+  // unitMode=exact 时只匹配本单位自身（供需要精确口径的场合使用）。
   const unitVals = inList('unit');
   if (unitVals && unitVals.length) {
-    where.push(`\`unit\` IN (${unitVals.map(() => '?').join(',')})`);
-    params.push(...unitVals);
+    const exact = String(q.get('unitMode') || '').trim() === 'exact';
+    const names = new Set();
+    unitVals.forEach((n) => {
+      if (exact) names.add(n);
+      else orgLib().namesOfName(n).forEach((x) => names.add(x));
+    });
+    const list = [...names];
+    if (list.length) {
+      where.push(`\`unit\` IN (${list.map(() => '?').join(',')})`);
+      params.push(...list);
+    } else {
+      where.push('1 = 0'); // 单位名在单位树里已不存在
+    }
   }
 
   const marked = q.get('marked');
@@ -180,7 +203,7 @@ const units = {
     return db.scalar('SELECT COUNT(*) c FROM `units`', [], 'c');
   },
   async create(u) {
-    const row = db.pickColumns(u, UNIT_COLUMNS);
+    const row = db.pickColumns(u, UNIT_COLUMNS, { table: 'units' });
     row.created_at = row.created_at || nowSql();
     const cols = Object.keys(row);
     await db.exec(
@@ -189,14 +212,13 @@ const units = {
     );
     return u;
   },
-  async update(id, patch) {
-    const row = db.pickColumns(patch, UNIT_COLUMNS.filter((c) => c !== 'id'));
+  async update(id, patch, conn) {
+    const row = db.pickColumns(patch, UNIT_COLUMNS.filter((c) => c !== 'id'), { table: 'units' });
     const cols = Object.keys(row).filter((c) => c in row);
     if (!cols.length) return 0;
-    const r = await db.exec(
-      `UPDATE \`units\` SET ${cols.map((c) => '`' + c + '` = ?').join(',')} WHERE \`id\` = ?`,
-      [...cols.map((c) => row[c]), id]
-    );
+    const sql = `UPDATE \`units\` SET ${cols.map((c) => '`' + c + '` = ?').join(',')} WHERE \`id\` = ?`;
+    const params = [...cols.map((c) => row[c]), id];
+    const r = conn ? await conn.exec(sql, params) : await db.exec(sql, params);
     return r.affectedRows;
   },
   async remove(id) {
@@ -212,11 +234,41 @@ const units = {
     for (const r of rows) map[String(r.unit || '')] = Number(r.c);
     return map;
   },
-  /** 单位改名：同步资产与用户里的单位名（事务） */
-  async renameCascade(oldName, newName, unitId) {
+  /**
+   * 单位改名：同步资产 / 用户里的「所属单位」。匹配口径：
+   *   1) unit = oldName —— 正常历史数据，按旧全称精确命中；
+   *   2) unit_id = unitId 且 unit <> newName —— 名称异写 / 简称 / 带空格的历史脏数据，
+   *      只要单位 id 正确就一并纠正，避免「改了名但台账仍是旧称」。
+   * 命中记录同时把 unit_id 补齐为 unitId（历史数据 unit_id 可能为空）。
+   * @param {Object} [conn] 传入则复用该事务连接；不传则自行开启事务。
+   * @returns {{assets:number, users:number}} 各表受影响行数
+   */
+  async renameCascade(oldName, newName, unitId, conn) {
+    const run = async (c) => {
+      const sentinel = unitId || '__no_unit_id__'; // unitId 为空时避免误命中 unit_id='' 的记录
+      const ra = await c.exec(
+        'UPDATE `assets` SET `unit` = ?, `unit_id` = ? WHERE `unit` = ? OR (`unit_id` = ? AND `unit` <> ?)',
+        [newName, unitId || '', oldName, sentinel, newName]
+      );
+      const ru = await c.exec(
+        'UPDATE `users` SET `unit` = ?, `unit_id` = ? WHERE `unit` = ? OR (`unit_id` = ? AND `unit` <> ?)',
+        [newName, unitId || '', oldName, sentinel, newName]
+      );
+      return { assets: ra.affectedRows, users: ru.affectedRows };
+    };
+    if (conn) return run(conn);
+    return db.tx(run);
+  },
+  /**
+   * 单位改名 + 更新单位表本身，放在同一个事务里，
+   * 杜绝「资产/用户已改名、单位表还是旧名」的中间状态。
+   * @returns {{assets:number, users:number}}
+   */
+  async renameUnitFull(id, oldName, newName, unitId, patch) {
     return db.tx(async (c) => {
-      await c.exec('UPDATE `assets` SET `unit` = ?, `unit_id` = ? WHERE `unit` = ?', [newName, unitId || '', oldName]);
-      await c.exec('UPDATE `users` SET `unit` = ?, `unit_id` = ? WHERE `unit` = ?', [newName, unitId || '', oldName]);
+      const counts = await this.renameCascade(oldName, newName, unitId, c);
+      await this.update(id, patch, c);
+      return counts;
     });
   },
   /** 删除单位后清理用户的失效引用 */
@@ -246,7 +298,7 @@ const users = {
     return db.scalar('SELECT COUNT(*) c FROM `users`', [], 'c');
   },
   async create(u) {
-    const row = db.pickColumns(u, USER_COLUMNS);
+    const row = db.pickColumns(u, USER_COLUMNS, { table: 'users' });
     row.created_at = row.created_at || nowSql();
     const cols = Object.keys(row);
     await db.exec(
@@ -256,7 +308,7 @@ const users = {
     return u;
   },
   async update(id, patch) {
-    const row = db.pickColumns(patch, USER_COLUMNS.filter((c) => c !== 'id'));
+    const row = db.pickColumns(patch, USER_COLUMNS.filter((c) => c !== 'id'), { table: 'users' });
     const cols = Object.keys(row);
     if (!cols.length) return 0;
     const r = await db.exec(
@@ -344,7 +396,7 @@ const assets = {
   },
 
   async create(a) {
-    const row = db.pickColumns(a, ASSET_COLUMNS);
+    const row = db.pickColumns(a, ASSET_COLUMNS, { table: 'assets' });
     row.created_at = row.created_at ? String(row.created_at).slice(0, 19).replace('T', ' ') : nowSql();
     row.updated_at = row.updated_at ? String(row.updated_at).slice(0, 19).replace('T', ' ') : row.created_at;
     const cols = Object.keys(row);
@@ -356,7 +408,7 @@ const assets = {
   },
 
   async update(id, patch) {
-    const row = db.pickColumns(patch, ASSET_COLUMNS.filter((c) => c !== 'id' && c !== 'sort_no'));
+    const row = db.pickColumns(patch, ASSET_COLUMNS.filter((c) => c !== 'id' && c !== 'sort_no'), { table: 'assets' });
     const cols = Object.keys(row);
     if (!cols.length) return 0;
     const r = await db.exec(
@@ -526,7 +578,7 @@ const images = {
     return rows[0] || null;
   },
   async add(rec) {
-    const row = db.pickColumns(rec, IMAGE_COLUMNS);
+    const row = db.pickColumns(rec, IMAGE_COLUMNS, { table: 'images' });
     row.uploaded_at = row.uploaded_at ? String(row.uploaded_at).slice(0, 19).replace('T', ' ') : nowSql();
     const cols = Object.keys(row);
     await db.exec(
@@ -545,6 +597,15 @@ const images = {
   },
   async removeByAsset(assetId) {
     const r = await db.exec('DELETE FROM `images` WHERE `asset_id` = ?', [assetId]);
+    return r.affectedRows;
+  },
+  /** 批量删除多条资产的图片（恢复「覆盖」模式清空用；磁盘文件不动） */
+  async removeByAssets(assetIds) {
+    if (!assetIds || !assetIds.length) return 0;
+    const r = await db.exec(
+      `DELETE FROM \`images\` WHERE \`asset_id\` IN (${assetIds.map(() => '?').join(',')})`,
+      assetIds
+    );
     return r.affectedRows;
   },
   /** 批量取多条资产的图片（地图/预览页一次拉齐） */
@@ -567,7 +628,7 @@ const images = {
 
 const logs = {
   async add(rec) {
-    const row = db.pickColumns(rec, LOG_COLUMNS);
+    const row = db.pickColumns(rec, LOG_COLUMNS, { table: 'logs' });
     row.ts = row.ts ? String(row.ts).slice(0, 19).replace('T', ' ') : nowSql();
     const cols = Object.keys(row);
     await db.exec(

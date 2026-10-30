@@ -33,7 +33,8 @@ const NAV = [
 ];
 
 function navVisible(item) {
-  if (item.sysAdmin && !Session.isSysAdmin()) return false;
+  // 系统设置：系统管理员看全部；单位管理员也要进去维护「本单位的报告参数」
+  if (item.sysAdmin && !(Session.isSysAdmin() || Session.isUnitAdmin())) return false;
   return !item.perm || Session.can(item.perm);
 }
 
@@ -194,8 +195,9 @@ function renderNav() {
 
 /**
  * 左侧「单位范围」树：
- *   · 系统管理员 / 未绑定单位：根节点「全部单位」+ 完整单位层级（上级 → 下级）
+ *   · 系统管理员：完整单位层级（上级 → 下级），可点选任一单位
  *   · 单位管理员等绑定单位的用户：以其所属单位为根，可切换到任意下级单位（下级只读）
+ *   · **没有「全部单位」**：必须落在具体单位上；点选上级单位时数据自动汇总其全部下级
  * 父节点条数为「本单位 + 全部下级」的合计，便于查看汇总。
  */
 function renderUnitTree() {
@@ -203,7 +205,6 @@ function renderUnitTree() {
   if (!box) return;
   clear(box);
 
-  const canAll = Scope.canAll();
   const arrow = Scope.collapsed ? '▸' : '▾';
 
   const nodeHtml = (n, depth) => {
@@ -212,13 +213,13 @@ function renderUnitTree() {
     const cnt = Scope.countTree(n.name);
     const own = Scope.countOf(n.name);
     const readonly = !Session.canWriteUnit(n.name);
-    const tip = `${n.path || n.name}${kids.length ? `\n含下级合计 ${cnt} 条（本单位 ${own} 条）` : `\n${own} 条`}${readonly ? '\n下级单位：只读' : ''}`;
+    const tip = `${n.path || n.name}${n.shortName ? `（简称：${n.shortName}）` : ''}${kids.length ? `\n含下级合计 ${cnt} 条（本单位 ${own} 条）` : `\n${own} 条`}${readonly ? '\n下级单位：只读' : ''}`;
     return `
       <div class="ut-node kid ${Scope.unit === n.name ? 'on' : ''}" data-u="${esc(n.name)}"
            style="padding-left:${4 + depth * 13}px" title="${esc(tip)}">
         <span class="ut-arw ${kids.length ? '' : 'blank'}" ${kids.length ? `data-fold="${esc(n.id)}"` : ''}>${kids.length ? (open ? '▾' : '▸') : '•'}</span>
         <span class="ut-ic dot" style="background:${esc(colorOf(CAT_COLOR, n.name, depth))}"></span>
-        <span class="ut-nm ellip">${esc(n.name)}</span>
+        <span class="ut-nm ellip">${esc(Scope.shortOf(n.name))}</span>
         ${readonly ? '<span class="ut-ro">只读</span>' : ''}
         <span class="ut-ct">${cnt}</span>
       </div>
@@ -226,24 +227,18 @@ function renderUnitTree() {
   };
 
   const roots = Scope.tree;
+  const canSwitch = Session.isSysAdmin() || Scope.units.length > 1;
   // 注意：h() 只返回模板的第一个根元素，整棵树必须包在单个节点里
   box.appendChild(h(`<div>
     <div class="ut-hd">
       <span>单位范围</span>
-      <span class="muted" style="font-size:11px">${canAll ? '点击切换' : '已锁定'}</span>
+      <span class="muted" style="font-size:11px">${canSwitch ? '点击切换' : '已锁定'}</span>
+      <div class="spacer" style="flex:1"></div>
+      <span class="ut-arw" id="ut-arw" title="展开 / 收起">${arrow}</span>
     </div>
-    <div class="ut-body">
-      ${canAll ? `
-      <div class="ut-node ${Scope.unit === '' ? 'on' : ''}" data-u="">
-        <span class="ut-arw" id="ut-arw" title="展开 / 收起">${arrow}</span>
-        <span class="ut-ic">⌸</span>
-        <span class="ut-nm">全部单位</span>
-        <span class="ut-ct">${Scope.total}</span>
-      </div>` : ''}
-      <div class="ut-kids" style="${Scope.collapsed ? 'display:none' : ''}">
-        ${roots.map((n) => nodeHtml(n, canAll ? 0 : 0)).join('')}
-        ${roots.length ? '' : '<div class="ut-empty">暂无单位数据</div>'}
-      </div>
+    <div class="ut-body" style="${Scope.collapsed ? 'display:none' : ''}">
+      ${roots.map((n) => nodeHtml(n, 0)).join('')}
+      ${roots.length ? '' : '<div class="ut-empty">暂无单位数据</div>'}
     </div>
   </div>`));
 
@@ -273,7 +268,11 @@ function updateCrumb() {
   const readonly = Scope.unit && !Session.canWriteUnit(Scope.unit);
   const me = Session.user || {};
   const role = esc(me.roleLabel || '');
-  el.innerHTML = `${role ? esc(role) + ' ｜ ' : ''}单位：<b>${esc(Scope.label())}</b>${readonly ? ' <span class="tag n">下级单位 · 只读</span>' : ''}`;
+  // 选中上级单位时数据自动汇总其全部下级，这里明示一下口径
+  const kids = Scope.unit ? Math.max(Scope.subtreeNames(Scope.unit).length - 1, 0) : 0;
+  const subTag = kids ? ` <span class="tag b">含 ${kids} 个下级单位</span>` : '';
+  // 显示简称，全称放 title（资产台账里的「所属单位」始终是全称）
+  el.innerHTML = `${role ? esc(role) + ' ｜ ' : ''}单位：<b title="${esc(Scope.label())}">${esc(Scope.shortOf(Scope.unit))}</b>${subTag}${readonly ? ' <span class="tag n">下级单位 · 只读</span>' : ''}`;
 }
 
 function go(pageKey, params) {

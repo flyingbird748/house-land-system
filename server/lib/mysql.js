@@ -201,8 +201,55 @@ function camelizeRows(rows) {
   return rows.map(camelizeRow);
 }
 
-/** 业务对象 -> 数据库列（只保留给定的列白名单） */
-function pickColumns(obj, columns) {
+/* ------------------------------ 字段长度保护 ------------------------------ */
+
+/**
+ * 表名 -> { 列名: 最大字符数 }，来自 information_schema，按需加载并长期缓存。
+ *
+ * 为什么需要：MySQL 严格模式下写入超长字符串会抛 ER_DATA_TOO_LONG
+ * （"Data too long for column 'title_no' at row 1"），整次导入 / 保存直接 500 失败，
+ * 用户只看到一个不知所云的数据库报错。这里在写入前把超长文本截断到列上限，
+ * 保证「能导进去」，超长情况由上层（导入预览 / 结果）明确提示。
+ */
+const limitCache = new Map();
+
+async function columnLimits(table) {
+  if (limitCache.has(table)) return limitCache.get(table);
+  let map = {};
+  try {
+    const [rows] = await getPool().execute(
+      'SELECT `column_name`, `character_maximum_length` FROM `information_schema`.`columns` '
+      + 'WHERE `table_schema` = DATABASE() AND `table_name` = ? AND `character_maximum_length` IS NOT NULL',
+      [table]
+    );
+    for (const r of rows) {
+      // MySQL 8 的 information_schema 返回的列名是大写，两种写法都要认
+      const col = r.column_name || r.COLUMN_NAME;
+      const len = r.character_maximum_length || r.CHARACTER_MAXIMUM_LENGTH;
+      const n = Number(len);
+      if (col && n > 0) map[String(col)] = n;
+    }
+  } catch (e) {
+    map = {}; // 取不到就不截断，保持原有行为
+  }
+  limitCache.set(table, map);
+  return map;
+}
+
+/** 同步读取已缓存的长度表（未加载过返回空对象） */
+function limitsOf(table) { return limitCache.get(table) || {}; }
+
+/** 启动时预加载常用表的长度上限，避免第一次写入才去查 information_schema */
+async function loadLimits(tables) {
+  const list = tables || ['assets', 'units', 'users', 'images', 'logs', 'settings'];
+  await Promise.all(list.map((t) => columnLimits(t).catch(() => {})));
+  return limitCache.size;
+}
+
+/** 业务对象 -> 数据库列（只保留给定的列白名单）。opts: { table, truncated } */
+function pickColumns(obj, columns, opts) {
+  const lim = opts && opts.table ? limitsOf(opts.table) : null;
+  const truncated = (opts && opts.truncated) || null;
   const out = {};
   for (const col of columns) {
     const ck = camel(col);
@@ -219,6 +266,14 @@ function pickColumns(obj, columns) {
     // 时间列：统一转成「本地时间」再入库（DATETIME 不带时区，存什么就读什么）
     if (DATETIME_COLUMNS.has(col)) v = time.toSqlDatetime(v);
     else if (DATE_COLUMNS.has(col)) v = time.toSqlDate(v);
+    // 超长截断：宁可截掉尾部，也不要让一次导入因为一条脏数据整体失败
+    if (typeof v === 'string' && lim) {
+      const max = lim[col];
+      if (max && v.length > max) {
+        if (truncated) truncated.push({ column: col, max: max, len: v.length });
+        v = v.slice(0, max);
+      }
+    }
     out[col] = v;
   }
   return out;
@@ -297,7 +352,10 @@ function friendlyError(e) {
   if (code === 'ER_NO_SUCH_TABLE') return '数据表尚未创建，请执行 npm run db:init 初始化数据库';
   if (code === 'ETIMEDOUT' || code === 'PROTOCOL_SEQUENCE_TIMEOUT') return '数据库连接超时，请检查网络与服务状态';
   if (code === 'ER_DUP_ENTRY') return '数据重复，违反唯一约束';
-  if (code === 'ER_DATA_TOO_LONG') return '字段内容超出长度限制';
+  if (code === 'ER_DATA_TOO_LONG') {
+    const m = /column '([^']+)'/i.exec(msg);
+    return m ? `字段「${m[1]}」的内容超出数据库长度限制` : '字段内容超出长度限制';
+  }
   if (code === 'ER_TRUNCATED_WRONG_VALUE') return '数据类型不匹配（例如把文本写进了数值列）';
   if (/mysql2/.test(msg) && /Cannot find module/.test(msg)) return msg;
   return msg;
@@ -330,5 +388,6 @@ async function close() {
 module.exports = {
   config, query, queryRaw, exec, tx, scalar, ping, close, runScript,
   camel, snake, camelizeRow, camelizeRows, pickColumns, friendlyError,
+  columnLimits, limitsOf, loadLimits,
   CONFIG_PATH, ROOT,
 };

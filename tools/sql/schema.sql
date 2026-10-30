@@ -13,18 +13,19 @@
 --      用 ENUM 会导致整行写入失败，校验放在应用层。
 -- =============================================================================
 
-CREATE DATABASE IF NOT EXISTS `house_land`
+CREATE DATABASE IF NOT EXISTS `estate_admin`
   DEFAULT CHARACTER SET utf8mb4
   DEFAULT COLLATE utf8mb4_0900_ai_ci;
 
-USE `house_land`;
+USE `estate_admin`;
 
 -- ---------------------------------------------------------------------------
 -- 单位（多级树）
 -- ---------------------------------------------------------------------------
 CREATE TABLE IF NOT EXISTS `units` (
   `id`         VARCHAR(64)  NOT NULL COMMENT '业务主键 unit_xxx',
-  `name`       VARCHAR(200) NOT NULL COMMENT '单位名称（全库唯一）',
+  `name`       VARCHAR(200) NOT NULL COMMENT '单位名称（全称，全库唯一；资产台账「所属单位」用它）',
+  `short_name` VARCHAR(200) NOT NULL DEFAULT '' COMMENT '单位简称（左侧单位树显示用，必填）',
   `code`       VARCHAR(64)  NOT NULL DEFAULT '' COMMENT '单位编码（可选）',
   `parent`     VARCHAR(64)  NOT NULL DEFAULT '' COMMENT '上级单位 id，空表示顶级',
   `sort`       INT          NOT NULL DEFAULT 0 COMMENT '同级排序',
@@ -85,11 +86,11 @@ CREATE TABLE IF NOT EXISTS `assets` (
   -- 产权信息
   `has_title`            VARCHAR(16)  NOT NULL DEFAULT '' COMMENT '有产权/无产权',
   `title_type`           VARCHAR(32)  NOT NULL DEFAULT '' COMMENT '产权形式',
-  `title_no`             VARCHAR(200) NOT NULL DEFAULT '' COMMENT '产权证号',
+  `title_no`             VARCHAR(500) NOT NULL DEFAULT '' COMMENT '产权证号',
   `multi_share_title`    VARCHAR(8)   NOT NULL DEFAULT '' COMMENT '多处房产共有同一产权证 是/否',
-  `multi_share_title_no` VARCHAR(200) NOT NULL DEFAULT '' COMMENT '共有产权证号',
+  `multi_share_title_no` VARCHAR(500) NOT NULL DEFAULT '' COMMENT '共有产权证号',
   `split_title`          VARCHAR(8)   NOT NULL DEFAULT '' COMMENT '一处房产划分为多个房产证 是/否',
-  `split_title_no`       VARCHAR(200) NOT NULL DEFAULT '' COMMENT '分拆产权证号',
+  `split_title_no`       VARCHAR(500) NOT NULL DEFAULT '' COMMENT '分拆产权证号',
 
   -- 面积与人员
   `area`            DECIMAL(16,2) NULL COMMENT '产权面积（㎡）',
@@ -117,6 +118,7 @@ CREATE TABLE IF NOT EXISTS `assets` (
   `leased_in`   VARCHAR(16)  NOT NULL DEFAULT '' COMMENT '是否租入借入',
   `lease_term`  VARCHAR(200) NOT NULL DEFAULT '' COMMENT '租入借入期限',
   `lease_rent`  DECIMAL(20,2) NULL COMMENT '租入租金（元）',
+  `historical_issue` VARCHAR(8) NOT NULL DEFAULT '' COMMENT '是否历史遗留问题（是/否）',
   `remark`      TEXT COMMENT '备注',
 
   -- 地图标注

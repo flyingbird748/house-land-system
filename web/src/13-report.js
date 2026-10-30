@@ -50,6 +50,7 @@ Pages.report = {
         `<span class="rp-chip">资产 <b>${fmt.n(m.total)}</b> 处</span>`,
         `<span class="rp-chip">总面积 <b>${fmt.area(m.totalArea)}</b> ㎡</span>`,
         `<span class="rp-chip">自有 <b>${fmt.n(m.own)}</b> · 借入 <b>${fmt.n(m.borrow)}</b> · 租入 <b>${fmt.n(m.rentIn)}</b></span>`,
+        `<span class="rp-chip" title="报告口径参数：统计范围内各单位参数之和（由各单位自行维护）；各单位都未填写时由报告引擎自动推算">口径参数：<b>${esc(paramScopeTxt(m))}</b></span>`,
         `<span class="rp-chip">截止 <b>${esc(m.asOf || '')}</b></span>`,
       ].join('');
 
@@ -57,7 +58,7 @@ Pages.report = {
       on($('#rp-rule', bar), 'click', () => { ruleOpen = !ruleOpen; draw(); });
       on($('#rp-print', bar), 'click', () => window.print());
       on($('#rp-md', bar), 'click', () => {
-        const name = `土地房屋资产统计分析报告-${(data.meta && data.meta.scopeLabel) || '全部单位'}-${(data.meta && data.meta.asOf) || ''}.md`;
+        const name = `土地房屋资产统计分析报告-${(data.meta && data.meta.scopeLabel) || Scope.label()}-${(data.meta && data.meta.asOf) || ''}.md`;
         downloadText(name, data.markdown, 'text/markdown;charset=utf-8');
       });
       on($('#rp-copy', bar), 'click', () => {
@@ -68,6 +69,13 @@ Pages.report = {
         } else fallbackCopy(txt, done);
       });
       return bar;
+    }
+
+    /** 口径参数来源：单单位 / 多单位合计 / 自动推算 */
+    function paramScopeTxt(m) {
+      if (m.paramScope === 'unit') return m.paramUnit || '本单位';
+      if (m.paramScope === 'sum') return `${m.paramCount || 0} 个单位合计`;
+      return '自动推算';
     }
 
     function fallbackCopy(txt, done) {

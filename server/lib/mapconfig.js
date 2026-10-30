@@ -40,7 +40,7 @@ const PROVIDERS = [
     needServices: ['JavaScript GL（地图显示）', 'WebServiceAPI（地址解析）'],
     steps: [
       { t: '注册并登录腾讯位置服务', d: '打开控制台，可用 QQ / 微信扫码登录，个人开发者即可申请。', url: 'https://lbs.qq.com/dev/console/application/mine' },
-      { t: '创建应用', d: '左侧「应用管理」→「我的应用」→ 创建应用，填写应用名称（如：房屋土地信息系统系统）与类型。' },
+      { t: '创建应用', d: '左侧「应用管理」→「我的应用」→ 创建应用，填写应用名称（如：房产土地管理系统）与类型。' },
       { t: '添加 Key 并勾选服务', d: '在应用下点「添加 Key」，勾选「JavaScript GL」用于地图显示、「WebServiceAPI」用于地址解析；「SDK」「微信小程序」等按需选择。' },
       { t: '配置域名白名单（生产必做）', d: 'Key 的「启用产品 → WebServiceAPI / JavaScript GL」里可填域名白名单，只填自己的部署域名（不带 http://）。本机调试可填 127.0.0.1 或留空。' },
       { t: '复制 Key 填入本页', d: '保存后控制台会显示一串 Key，复制粘贴到上方输入框，点「测试连接」验证。' },
@@ -319,8 +319,215 @@ async function reverse(lng, lat) {
   }
 }
 
+/* ------------------------------ 行政区划边界 ------------------------------ */
+
+/** 边界缓存（进程内）：provider|区名|精度 → 结果。避免反复消耗服务商调用额度 */
+const DIST_CACHE = new Map();
+
+/* 坐标换算：与前端 00-geo.js 同一套算法。系统统一按 GCJ-02 存储，
+   天地图返回的是 CGCS2000（≈WGS84），需要换算后入库口径才与资产点位一致。 */
+const GCJ_PI = Math.PI;
+const GCJ_A = 6378245.0;
+const GCJ_EE = 0.00669342162296594323;
+
+function gcjTLat(x, y) {
+  let ret = -100.0 + 2.0 * x + 3.0 * y + 0.2 * y * y + 0.1 * x * y + 0.2 * Math.sqrt(Math.abs(x));
+  ret += (20.0 * Math.sin(6.0 * x * GCJ_PI) + 20.0 * Math.sin(2.0 * x * GCJ_PI)) * 2.0 / 3.0;
+  ret += (20.0 * Math.sin(y * GCJ_PI) + 40.0 * Math.sin(y / 3.0 * GCJ_PI)) * 2.0 / 3.0;
+  ret += (160.0 * Math.sin(y / 12.0 * GCJ_PI) + 320 * Math.sin(y * GCJ_PI / 30.0)) * 2.0 / 3.0;
+  return ret;
+}
+
+function gcjTLng(x, y) {
+  let ret = 300.0 + x + 2.0 * y + 0.1 * x * x + 0.1 * x * y + 0.1 * Math.sqrt(Math.abs(x));
+  ret += (20.0 * Math.sin(6.0 * x * GCJ_PI) + 20.0 * Math.sin(2.0 * x * GCJ_PI)) * 2.0 / 3.0;
+  ret += (20.0 * Math.sin(y * GCJ_PI) + 40.0 * Math.sin(y / 3.0 * GCJ_PI)) * 2.0 / 3.0;
+  ret += (150.0 * Math.sin(x / 12.0 * GCJ_PI) + 300.0 * Math.sin(x / 30.0 * GCJ_PI)) * 2.0 / 3.0;
+  return ret;
+}
+
+function wgs84ToGcj02(lng, lat) {
+  if (!(lng > 72.004 && lng < 137.8347 && lat > 0.8293 && lat < 55.8271)) return { lng, lat };
+  let dLat = gcjTLat(lng - 105.0, lat - 35.0);
+  let dLng = gcjTLng(lng - 105.0, lat - 35.0);
+  const radLat = lat / 180.0 * GCJ_PI;
+  let magic = Math.sin(radLat);
+  magic = 1 - GCJ_EE * magic * magic;
+  const sqrtMagic = Math.sqrt(magic);
+  dLat = (dLat * 180.0) / ((GCJ_A * (1 - GCJ_EE)) / (magic * sqrtMagic) * GCJ_PI);
+  dLng = (dLng * 180.0) / (GCJ_A / sqrtMagic * Math.cos(radLat) * GCJ_PI);
+  return { lng: lng + dLng, lat: lat + dLat };
+}
+
+/** 腾讯返回的 polygon 是扁平点串 [lng,lat,lng,lat,…]，转成 [{lng,lat}] */
+function flatToRing(flat) {
+  const out = [];
+  for (let i = 0; i + 1 < flat.length; i += 2) {
+    const lng = Number(flat[i]);
+    const lat = Number(flat[i + 1]);
+    if (Number.isFinite(lng) && Number.isFinite(lat)) out.push({ lng, lat });
+  }
+  return out;
+}
+
+/** 腾讯行政区划索引缓存（struct_type=1 嵌套结构，含父子关系） */
+let LIST_IDX = null;
+
+async function tmapIndex(key) {
+  if (LIST_IDX) return LIST_IDX;
+  const r = await httpJson('https://apis.map.qq.com/ws/district/v1/list?struct_type=1&key=' + encodeURIComponent(key), 15000);
+  const idx = new Map();
+  (function walk(ns, parent) {
+    (ns || []).forEach((n) => {
+      const rec = { id: n.id, fullname: n.fullname, name: n.name, parentId: parent };
+      [n.fullname, n.name].forEach((k) => {
+        if (!k) return;
+        if (!idx.has(k)) idx.set(k, []);
+        idx.get(k).push(rec);
+      });
+      walk(n.districts, n.id);
+    });
+  })((r.json || {}).result || [], '');
+  LIST_IDX = idx;
+  return idx;
+}
+
+/**
+ * 在索引里查找区县。
+ * 区县重名很常见 —— 实测「江北区」同时存在于重庆和浙江宁波，直接按名称全局匹配
+ * 会把宁波的边界画到重庆上，所以只要给出了所属市，就必须在市级子节点中匹配。
+ */
+function lookupDistrict(idx, nm, city) {
+  const arr = idx.get(nm) || [];
+  if (!arr.length) return null;
+  if (city) {
+    const cs = idx.get(city) || [];
+    if (cs.length) {
+      const ids = new Set(cs.map((x) => x.id));
+      const hit = arr.find((x) => ids.has(x.parentId));
+      // 该市下确实没有这个区县：宁可不画，也绝不能画到别的省去
+      return hit || null;
+    }
+  }
+  return arr.length === 1 ? arr[0] : null; // 无上下文且存在重名，判定不确定，跳过
+}
+
+/** 腾讯：区县名 → adcode → 边界多边形（文档要求 get_polygon 仅在 keyword 为单个 adcode 时生效） */
+async function districtTmap(nm, key, mo, city) {
+  const idx = await tmapIndex(key);
+  const hit = lookupDistrict(idx, nm, city);
+  if (!hit) {
+    return {
+      ok: false,
+      msg: city
+        ? '腾讯位置服务的行政区划数据里，' + city + '下没有「' + nm + '」，无法勾绘该区边界（可改用国家权威数据源：在系统设置切换/配置天地图服务端密钥）'
+        : '腾讯位置服务未找到「' + nm + '」的行政区划数据（若该名称存在重名，请提供更完整的名称）',
+      rings: [],
+    };
+  }
+  const d = await httpJson('https://apis.map.qq.com/ws/district/v1/search?keyword='
+    + encodeURIComponent(hit.id) + '&get_polygon=2&max_offset=' + mo + '&key=' + encodeURIComponent(key), 12000);
+  const it = (((d.json || {}).result || [])[0] || [])[0];
+  if (!it || !it.polygon || !it.polygon.length) {
+    return { ok: false, msg: '「' + nm + '」未返回边界数据', rings: [] };
+  }
+  const rings = it.polygon.map(flatToRing).filter((r) => r.length >= 3);
+  if (!rings.length) return { ok: false, msg: '「' + nm + '」边界数据为空', rings: [] };
+  return { ok: true, msg: '', name: nm, rings, source: '腾讯位置服务' };
+}
+
+/**
+ * 天地图：行政区划查询（administrative），返回境界面 rings。
+ * 天地图是国家基础地理信息数据源，区县数据比商业地图厂商完整（含江北、渝北等）。
+ */
+async function districtTianditu(nm, key) {
+  const postStr = JSON.stringify({
+    searchWord: { keyword: nm, level: 12, dataType: 'year' },
+    searchType: '1', needAll: 'true',
+  });
+  const r = await httpJson('https://api.tianditu.gov.cn/administrative?postStr='
+    + encodeURIComponent(postStr) + '&type=query&tk=' + encodeURIComponent(key), 12000);
+  const j = r.json || {};
+  if (j.status !== '0') {
+    return { ok: false, msg: '天地图返回：' + (j.msg || j.status || '未知错误'), rings: [] };
+  }
+  const raw = [].concat(j.rings || [], (j.districtBean && j.districtBean.rings) || []);
+  const rings = raw.map((x) => {
+    const s = typeof x === 'string' ? x : String((x && x.points) || '');
+    return s.split(';').map((p) => {
+      const ab = String(p).split(',');
+      const lng = Number(ab[0]);
+      const lat = Number(ab[1]);
+      if (!Number.isFinite(lng) || !Number.isFinite(lat)) return null;
+      return wgs84ToGcj02(lng, lat); // 统一换算到 GCJ-02，避免与资产点位错位
+    }).filter(Boolean);
+  }).filter((r) => r.length >= 3);
+  if (!rings.length) {
+    return {
+      ok: false,
+      msg: '天地图未返回「' + nm + '」的边界，请确认该密钥为「服务端」应用且已开通行政区划服务',
+      rings: [],
+    };
+  }
+  return { ok: true, msg: '', name: nm, rings, source: '天地图' };
+}
+
+/**
+ * 行政区划边界（区/县级别）。
+ * @param {string} name 区县名，如「渝北区」
+ * @param {number|{maxOffset?:number, city?:string}} opts
+ *        兼容旧写法：直接传数字表示 maxOffset。
+ *        city 为所属市（如「重庆市」）—— 用于消解区县重名，强烈建议传入。
+ * @returns {Promise<{ok:boolean, msg:string, name:string, rings:Array<Array<{lng:number,lat:number}>>, source?:string}>}
+ */
+async function district(name, opts) {
+  const o = typeof opts === 'number' ? { maxOffset: opts } : (opts || {});
+  const nm = String(name || '').trim();
+  const city = String(o.city || '').trim();
+  if (!nm) return { ok: false, msg: '缺少区县名称', rings: [] };
+  const c = await get();
+  // 行政区划属国家基础地理数据：只要配置了天地图密钥就优先用它（权威、区县完整，
+  // 实测腾讯重庆数据缺江北/渝北）；天地图未配置时才退回当前底图服务商。
+  // 这样即便底图仍是腾讯，也能拿到国家权威的区县边界。
+  const tdKey = String(c.keys.tianditu || '').trim();
+  const useTd = !!tdKey;
+  const src = useTd ? 'tianditu' : c.provider;
+  const key = useTd ? tdKey : String(c.keys[c.provider] || '').trim();
+  if (!key) return { ok: false, msg: '未配置地图服务密钥，无法获取行政区划边界', rings: [] };
+
+  const mo = Number(o.maxOffset) || 500;
+  const ck = src + '|' + (city || '-') + '|' + nm + '|' + mo;
+  if (DIST_CACHE.has(ck)) return DIST_CACHE.get(ck);
+
+  let out;
+  try {
+    out = useTd
+      ? await districtTianditu(nm, key)
+      : await districtTmap(nm, key, mo, city);
+  } catch (e) {
+    out = { ok: false, msg: '行政区划边界获取失败：' + (e.message || String(e)), rings: [] };
+  }
+  if (out.ok) DIST_CACHE.set(ck, out); // 只缓存成功结果，失败留给下次重试
+  return out;
+}
+
+/**
+ * 从单位全称解析「所属市 + 区县」：重庆市渝北区税务局 → { city:'重庆市', name:'渝北区' }
+ * 市局机关这类不含区县的单位返回空 name（不画边界）。
+ */
+function parseUnitDistrict(unitName) {
+  // 先去掉「国家税务总局」等系统前缀，否则会把「总局重庆市」误当成市名
+  let s = String(unitName || '').trim().replace(/^国家税务总局/, '');
+  const cm = s.match(/([\u4e00-\u9fa5]{2,4}市)/);
+  const city = cm ? cm[1] : '';
+  const rest = s.replace(/([\u4e00-\u9fa5]{2,4}市)/, '').trim();
+  const nm = rest.match(/^[\u4e00-\u9fa5]{1,7}(?:自治县|自治旗|[区县])/);
+  return { city, name: nm ? nm[0] : '' };
+}
+
 module.exports = {
   PROVIDERS, PROVIDER_KEYS, DEFAULT_CENTER,
   get, set, adminView, publicConfig, maskKey,
   testKey, geocode, reverse, search,
+  district, parseUnitDistrict,
 };

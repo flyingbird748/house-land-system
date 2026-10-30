@@ -188,6 +188,7 @@ Pages.units = {
 
     const add = h('<button class="btn pri sm">＋ 新增单位</button>');
     on(add, 'click', () => editUnit(null, rows, load));
+    $('.acts', wrap).appendChild(h('<span class="muted" style="font-size:11.5px;margin-right:10px">▲▼ 调整同级顺序，左侧单位树同步刷新</span>'));
     $('.acts', wrap).appendChild(add);
 
     async function load() {
@@ -198,8 +199,12 @@ Pages.units = {
         render(rows);
         // 单位有增删 / 层级变动时同步左侧单位树
         await Scope.refresh();
-        if (Scope.unit && Scope.units.indexOf(Scope.unit) < 0) Scope.set('');
-        else renderUnitTree();
+        // 当前单位被删除 / 改名后：没有「全部单位」可退回，直接落到第一个可见单位
+        if (Scope.unit && Scope.units.indexOf(Scope.unit) < 0) {
+          Scope.unit = Scope.units[0] || '';
+          if (Scope.unit) localStorage.setItem(Scope.key(), Scope.unit);
+          Scope.emit();
+        } else renderUnitTree();
       } catch (e) { box.innerHTML = `<div class="empty">${esc(e.message)}</div>`; }
     }
 
@@ -231,24 +236,35 @@ Pages.units = {
       list.forEach((u) => { byId[u.id] = u; });
       // 按层级排序输出：父在前、子紧随其后
       const ordered = [];
-      const walk = (parentId, depth) => list.filter((u) => (u.parent || '') === parentId)
-        .sort((a, b) => (a.sort || 0) - (b.sort || 0) || String(a.name).localeCompare(String(b.name), 'zh-CN'))
-        .forEach((u) => { ordered.push({ u, depth }); walk(u.id, depth + 1); });
+      const walk = (parentId, depth) => {
+        const sibs = list.filter((u) => (u.parent || '') === parentId)
+          .sort((a, b) => (a.sort || 0) - (b.sort || 0) || String(a.name).localeCompare(String(b.name), 'zh-CN'));
+        // 记下同级的位次，用于渲染「上移 / 下移」（首尾禁用）
+        sibs.forEach((u, i) => { ordered.push({ u, depth, sib: i, sibCount: sibs.length }); walk(u.id, depth + 1); });
+      };
       walk('', 0);
 
-      const tbl = h(`<table class="tbl"><thead><tr><th style="width:52px">序</th><th>单位名称</th><th>上级单位</th><th>代码</th>
+      const tbl = h(`<table class="tbl"><thead><tr><th style="width:52px">序</th><th>单位全称</th><th>单位简称</th><th>上级单位</th><th>代码</th>
         <th class="right">本单位</th><th class="right">含下级</th><th class="right">操作</th></tr></thead><tbody></tbody></table>`);
       const tb = $('tbody', tbl);
-      ordered.forEach(({ u, depth }, i) => {
+      ordered.forEach(({ u, depth, sib, sibCount }, i) => {
         const hasKid = list.some((x) => x.parent === u.id);
+        const upBtn = sib > 0
+          ? `<span class="link" data-up="${u.id}" title="上移（同级第 ${sib} → ${sib + 1} 位）">▲</span>`
+          : '<span class="muted" title="已是同级第一个">▲</span>';
+        const dnBtn = sib < sibCount - 1
+          ? `<span class="link" data-dn="${u.id}" title="下移（同级第 ${sib + 1} → ${sib + 2} 位）">▼</span>`
+          : '<span class="muted" title="已是同级最后一个">▼</span>';
         tb.appendChild(h(`<tr>
           <td class="muted mono">${i + 1}</td>
           <td style="padding-left:${10 + depth * 16}px">${depth ? '<span class="muted">└ </span>' : ''}${esc(u.name)}${hasKid ? ' <span class="tag n">上级</span>' : ''}</td>
+          <td>${esc(u.shortName || u.name)}</td>
           <td class="muted">${esc(u.parentName || '—（顶级单位）')}</td>
           <td class="muted mono">${esc(u.code || '-')}</td>
           <td class="right mono">${fmt.n(u.assetCount || 0)}</td>
           <td class="right mono">${fmt.n(sums[u.id] || 0)}</td>
           <td class="right">
+            ${upBtn} ${dnBtn}
             <span class="link" data-e="${u.id}">编辑</span>
             <span class="link dg" data-x="${u.id}">删除</span>
           </td>
@@ -256,6 +272,18 @@ Pages.units = {
       });
       box.appendChild(tbl);
 
+      /** 同级排序：成功后立即重排表格并刷新左侧单位树 */
+      const moveUnit = async (id, dir) => {
+        try {
+          const r = await API.post('/api/units/sort', { id, dir });
+          if (!r.moved) { toast('已经在同级的边界了', 'ok'); return; }
+          await load();                       // 内部会 Scope.refresh() + renderUnitTree()
+          await Session.loadOptions(true);    // 单位下拉等一并更新
+          toast('顺序已更新', 'ok');
+        } catch (e) { toast(e.message, 'err'); }
+      };
+      $$('[data-up]', box).forEach((n) => on(n, 'click', () => moveUnit(n.dataset.up, 'up')));
+      $$('[data-dn]', box).forEach((n) => on(n, 'click', () => moveUnit(n.dataset.dn, 'down')));
       $$('[data-e]', box).forEach((n) => on(n, 'click', () => editUnit(list.find((x) => x.id === n.dataset.e), list, load)));
       $$('[data-x]', box).forEach((n) => on(n, 'click', async () => {
         const u = list.find((x) => x.id === n.dataset.x);
@@ -284,7 +312,10 @@ function editUnit(u, allRows, done) {
 
   modal({
     title: isNew ? '新增单位' : '编辑单位：' + u.name,
-    body: `<div class="field"><label>单位全称</label><input class="inp" id="nu-n" value="${esc(u ? u.name : '')}" placeholder="例如：国家税务总局重庆市江北区税务局"></div>
+    body: `<div class="field"><label>单位全称</label><input class="inp" id="nu-n" value="${esc(u ? u.name : '')}" placeholder="例如：国家税务总局重庆市江北区税务局">
+             <div class="muted" style="font-size:11.5px;margin-top:4px">资产台账的「所属单位」用这个名称，导入数据时按它匹配。</div></div>
+           <div class="field"><label>单位简称<b style="color:var(--danger)">*</b></label><input class="inp" id="nu-s" value="${esc(u ? (u.shortName || u.name || '') : '')}" placeholder="例如：江北区税务局">
+             <div class="muted" style="font-size:11.5px;margin-top:4px">左侧单位树显示这个名称，必填且不能与其他单位重复。</div></div>
            <div class="field"><label>上级单位（留空则为顶级单位）</label>
              <select class="sel" id="nu-p"><option value="">— 顶级单位 —</option>${opts}</select>
              <div class="muted" style="font-size:11.5px;margin-top:4px">上级单位的用户可查看本单位（下级）数据，但不能修改。</div>
@@ -296,10 +327,24 @@ function editUnit(u, allRows, done) {
       {
         text: '保存', cls: 'pri', onClick: async (close) => {
           try {
-            const data = { name: $('#nu-n').value.trim(), code: $('#nu-c').value.trim(), parent: $('#nu-p').value };
-            if (isNew) await API.post('/api/units', data);
-            else await API.put('/api/units/' + u.id, data);
-            toast('已保存', 'ok'); close(); await Session.loadOptions(true); done && done();
+            const data = {
+              name: $('#nu-n').value.trim(),
+              shortName: $('#nu-s').value.trim(),
+              code: $('#nu-c').value.trim(),
+              parent: $('#nu-p').value,
+            };
+            if (!data.shortName) { $('#nu-err').textContent = '请填写单位简称'; return; }
+            let r;
+            if (isNew) r = await API.post('/api/units', data);
+            else r = await API.put('/api/units/' + u.id, data);
+            const sa = Number((r && r.syncedAssets) || 0);
+            const su = Number((r && r.syncedUsers) || 0);
+            if (!isNew && r && r.renamed) {
+              toast('已保存，并同步更新 ' + sa + ' 条资产的「所属单位」' + (su ? '、' + su + ' 个用户' : ''), 'ok');
+            } else {
+              toast('已保存', 'ok');
+            }
+            close(); await Session.loadOptions(true); done && done();
           } catch (e) { $('#nu-err').textContent = e.message; }
         },
       },

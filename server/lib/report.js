@@ -17,7 +17,7 @@
  */
 const fs = require('fs');
 const path = require('path');
-const reportcfg = require('./reportcfg.js');
+// 注：报告参数不再由本模块读取，统一由 server.js 调 reportcfg.resolve() 汇总后以 ctx.params 传入。
 
 const TEMPLATE_PATH = path.join(__dirname, '..', 'assets', 'report-template.md');
 
@@ -188,7 +188,7 @@ function useUnitTokens(a) {
  * 台账每条记录填的是「该房产内实有人数」，同一办公区的多处房产会重复填写同一个值
  * （例如金桥北岸 8 处房产都填 52 人），直接求和会成倍虚高。
  * 口径：按「实际人数」取值去重后求和。
- * 已知局限：两个办公区人数恰好相同时会被合并，精确人数请在「系统设置 → 报告参数」维护。
+ * 已知局限：两个办公区人数恰好相同时会被合并，精确人数请在各单位的「报告参数」中维护。
  */
 function staffNow(list) {
   const s = new Set();
@@ -307,18 +307,19 @@ async function build(assets, ctx) {
     '局名再去掉省级与市级前缀后的剩余部分（如「重庆市江北区」→「江北区」）。');
 
   /* ---- 人数与机构 ---- */
-  const cfg = await reportcfg.get();
-  const cfgOf = (k) => (params[k] === undefined || params[k] === null || params[k] === '' ? cfg[k] : params[k]);
+  // 报告参数由各单位维护，取数时 reportcfg.resolve() 已按统计范围求和（单位 → 无则兜底推算）；
+  // 这里只区分「有值 / 未设置」，历史遗留的「全局默认」不再参与。
+  const cfgOf = (k) => (params[k] === undefined || params[k] === null || params[k] === '' ? '' : params[k]);
 
   const staffN = (cfgOf('actualStaff') === '' || cfgOf('actualStaff') === undefined)
     ? staffNow(list)
     : num(cfgOf('actualStaff'));
   put('现有干部职工', '现有干部职工人数', staffN,
-    '优先取「系统设置 → 报告参数」的现有干部职工人数；未设置时按台账「实际人数」取值去重后求和——同一办公区的多处房产会重复填写同一个人数，直接求和会成倍虚高。');
+    '取统计范围内各单位「报告参数」之和；各单位都未填写时按台账「实际人数」取值去重后求和——同一办公区的多处房产会重复填写同一个人数，直接求和会成倍虚高。');
 
   const approvedCfg = cfgOf('approvedStaff');
   let approvedN = num(approvedCfg);
-  let approvedRule = '取「系统设置 → 报告参数」的编制干部职工人数。';
+  let approvedRule = '取统计范围内各单位「报告参数」中编制干部职工人数之和。';
   if (!approvedN) {
     const mx = list.reduce((m, a) => Math.max(m, num(a.approvedStaff)), 0);
     if (mx > 0) {
@@ -334,12 +335,12 @@ async function build(assets, ctx) {
   const deptCfg = cfgOf('deptCount');
   const deptN = (deptCfg === '' || deptCfg === undefined) ? deptCount(list) : num(deptCfg);
   put('科室数', '内设科室（组、中心）数', deptN,
-    '优先取「系统设置 → 报告参数」的内设科室数；未设置时从资产「使用单位（使用人）」中抽取以「科/组/中心/办公室/部/党委」结尾且不含「税务所」的名称去重计数。');
+    '取统计范围内各单位「报告参数」中内设科室数之和；各单位都未填写时从资产「使用单位（使用人）」中抽取以「科/组/中心/办公室/部/党委」结尾且不含「税务所」的名称去重计数。');
 
   const officeCfg = cfgOf('officeCount');
   const officeN = (officeCfg === '' || officeCfg === undefined) ? officeCount(list) : num(officeCfg);
   put('税务所数', '税务所数', officeN,
-    '优先取「系统设置 → 报告参数」的税务所数；未设置时从「使用单位（使用人）」与资产名称中用正则抽取「××税务所」并去重计数。');
+    '取统计范围内各单位「报告参数」中税务所数之和；各单位都未填写时从「使用单位（使用人）」与资产名称中用正则抽取「××税务所」并去重计数。');
 
   /* ---- 概况 ---- */
   put('总处数', '资产总处数', list.length, '统计范围内资产条数（含自有、借入、租入及历史遗留）。');
@@ -402,13 +403,13 @@ async function build(assets, ctx) {
     '历史遗留房产按「产权形式」出现频次取前 3 项，每项截断 24 字；全空时显示「待进一步核实」。');
 
   /* ---- 二、自有按资产分类 ---- */
-  const asOfCfg = (params.asOf === undefined || params.asOf === null || params.asOf === '') ? cfg.asOf : params.asOf;
+  const asOfCfg = cfgOf('asOf');
   const d = asOfCfg ? new Date(String(asOfCfg)) : new Date();
   const asOf = Number.isNaN(d.getTime())
     ? new Date().toLocaleDateString('zh-CN')
     : `${d.getFullYear()}年${d.getMonth() + 1}月${d.getDate()}日`;
   put('截止日期', '报告截止日期', asOf,
-    '取「系统设置 → 报告参数」的报告截止日期（YYYY-MM-DD），未设置时取系统当天，格式化为「××××年×月×日」。');
+    '取统计范围内各单位「报告参数」中最晚的报告截止日期（YYYY-MM-DD），各单位都未填写时取系统当天，格式化为「××××年×月×日」。');
 
   const ownRooms = own.filter((a) => a.category !== '土地');
   const ownLand = own.filter((a) => a.category === '土地');
@@ -473,12 +474,12 @@ async function build(assets, ctx) {
   if (staffN > 0 && rawStaff > staffN * 1.2) {
     notes.push(`台账「实际人数」按房产逐条填写，同一办公区的多处房产会重复填写同一个人数`
       + `（逐条求和为 ${rawStaff} 人）。本报告按办公区去重后为 ${staffN} 人；`
-      + `若两个办公区人数恰好相同会被合并，精确人数请在「系统设置 → 报告参数」维护。`);
+      + `若两个办公区人数恰好相同会被合并，精确人数请在各单位的「报告参数」中维护。`);
   }
 
   if (!num(cfgOf('approvedStaff')) && !list.some((a) => num(a.approvedStaff) > 0)) {
     notes.push(`台账「所在单位编制人数」全部为空，「人均占用办公用房」的分母改用现有干部职工人数 `
-      + `${staffN} 人（模板表述为「按编制人数计算」）。准确编制数请在「系统设置 → 报告参数」维护。`);
+      + `${staffN} 人（模板表述为「按编制人数计算」）。准确编制数请在各单位的「报告参数」中维护。`);
   }
 
   const noAge = ownRooms.filter((a) => !Number.isFinite(Number(a.age))).length;

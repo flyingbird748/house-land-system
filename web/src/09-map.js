@@ -72,6 +72,7 @@ const MapPage = {
     this.tempMarker = Geo.destroyLayer(this.tempMarker);
     this.polygonLayer = Geo.destroyLayer(this.polygonLayer);
     this.polyLayer = Geo.destroyLayer(this.polyLayer);
+    this.clearDistricts();
     this.map = Geo.destroyMap(this.map);
     this.rootEl = null;
   },
@@ -131,6 +132,14 @@ const MapPage = {
             <span class="muted" id="mp-mode" style="font-size:12px">点击左侧资产 → 在地图上打点标注</span>
             <button class="btn sm" id="mp-exit" style="display:none;margin-left:8px">退出标注</button>
           </div>
+          <div class="map-box" id="mp-view">
+            <div class="mp-seg" id="mp-maptype">
+              <span class="mp-seg-b on" data-t="vector">普通地图</span>
+              <span class="mp-seg-b" data-t="satellite">卫星地图</span>
+            </div>
+            <div class="mp-legend" id="mp-legend"></div>
+            <div class="muted" id="mp-dist" style="font-size:11px;margin-top:6px;line-height:1.6"></div>
+          </div>
         </div>
       </div>
     </div>`);
@@ -168,6 +177,7 @@ const MapPage = {
 
     on($('#mp-fit', page), 'click', () => self.fitAll());
     on($('#mp-geo', page), 'click', () => self.batchGeocode());
+    bindMapTypeSeg(page, 'mp-maptype', () => self.map);
     on($('#mp-draw-on', page), 'click', () => self.startDraw());
     on($('#mp-draw-ok', page), 'click', () => self.finishDraw());
     on($('#mp-draw-clr', page), 'click', () => self.undoDraw());
@@ -262,6 +272,50 @@ const MapPage = {
     Geo.onMap(this.map, 'click', (evt) => self.onMapClick(evt));
 
     this.refresh(el);
+    this.loadDistricts();
+  },
+
+  /** 行政区分界线：勾绘当前选中单位（含下级）对应区县的边界，随单位切换自动刷新 */
+  async loadDistricts() {
+    if (!this.map) return;
+    this.clearDistricts();
+    let r = null;
+    try { r = await API.getQ('/api/geo/district', Scope.params({})); }
+    catch (e) { return; } // 边界只是辅助图层，取不到不影响打点等主流程
+
+    const list = (r && r.districts) || [];
+    const colors = ['#d92d20', '#8b5cf6', '#eab308', '#0b8ec9', '#12a670', '#e0669b'];
+    let ci = 0;
+    const notes = [];
+    list.forEach((d) => {
+      if (!d) return;
+      if (!d.ok || !d.rings || !d.rings.length) {
+        notes.push(`<span style="color:var(--danger)">✕</span> ${esc(d.name || '')}（${esc(d.msg || '无边界数据')}）`);
+        return;
+      }
+      const color = colors[ci % colors.length]; ci++;
+      // 折线图层不支持「一层多色」，因此每个区县各建一层、按层定色
+      const layer = Geo.polylineLayer(this.map, { borderColor: color, borderWidth: 3 });
+      this.distLayers.push(layer);
+      Geo.setPaths(layer, d.rings.map((ring, ri) => ({
+        id: (d.name || 'x') + ':' + ri,
+        styleId: 'd',
+        paths: ring.map((p) => {
+          const c = Geo.toMap(p.lat, p.lng); // 后端统一返回 GCJ-02，按底图坐标系换算
+          return { lat: c.lat, lng: c.lng };
+        }),
+      })));
+      notes.push(`<span style="color:${color}">━</span> ${esc(d.name || '')} 边界`);
+    });
+    this.districts = list;
+    const box = $('#mp-dist', this.rootEl);
+    if (box) box.innerHTML = notes.length ? notes.join('<br>') : '';
+  },
+
+  clearDistricts() {
+    (this.distLayers || []).forEach((l) => { try { Geo.destroyLayer(l); } catch (e) { /* 忽略 */ } });
+    this.distLayers = [];
+    this.districts = [];
   },
 
   /** 刷新地图：重绘点位，等容器布局完成后再校正尺寸与视野 */
@@ -423,15 +477,15 @@ const MapPage = {
     if (!this.markers) return;
     const marked = this.assets.filter((a) => this.isMarked(a));
 
-    const cats = [...new Set(marked.map((a) => a.category || '未填写'))];
+    // 点位按「房产性质」着色：自用办公蓝 / 出租出借黄 / 借用紫 / 闲置红 / 已拆除·入驻中心·历史遗留褐 / 其他绿
     const styles = {};
-    cats.forEach((c, i) => {
-      styles['s' + i] = { src: markerIcon(colorOf(CAT_COLOR, c, i)), width: 26, height: 34, anchorX: 13, anchorY: 34 };
+    PROP_KINDS.forEach((k) => {
+      styles[k] = { src: markerIcon(PROP_COLOR[k]), width: 26, height: 34, anchorX: 13, anchorY: 34 };
     });
 
     const geoms = marked.map((a) => ({
       id: a.id,
-      styleId: 's' + cats.indexOf(a.category || '未填写'),
+      styleId: propertyKind(a),
       position: { lat: a.lat, lng: a.lng },
     }));
 
@@ -448,6 +502,20 @@ const MapPage = {
     // 否则筛选后已消失的点位会残留在地图上。
     Geo.setMarkers(this.markers, geoms);
     Geo.setPaths(this.polygonLayer, polys);
+    this.renderLegend();
+  },
+
+  /** 房产性质图例（与点位配色同源），并带上各类已标注数量 */
+  renderLegend() {
+    const box = $('#mp-legend', this.rootEl);
+    if (!box) return;
+    const marked = this.assets.filter((a) => this.isMarked(a));
+    const cnt = {};
+    marked.forEach((a) => { const k = propertyKind(a); cnt[k] = (cnt[k] || 0) + 1; });
+    clear(box);
+    PROP_KINDS.forEach((k) => {
+      box.appendChild(h(`<div class="li"><span class="dot" style="background:${PROP_COLOR[k]}"></span>${esc(PROP_LABEL[k])} <span class="muted">${cnt[k] || 0}</span></div>`));
+    });
   },
 
   fitAll() {
@@ -697,9 +765,9 @@ const MapPage = {
   async batchGeocode() {
     const todo = this.assets.filter((a) => !this.isMarked(a) && a.location);
     if (!todo.length) { toast('没有可用于解析的未标注资产', 'warn'); return; }
-    const n = Math.min(todo.length, 60);
+    const n = todo.length;   // 一次处理全部未标注资产（不再限制前 60 条）
     const pname = (Geo.cfg && Geo.cfg.providerName) || '地图服务';
-    if (!await confirmDlg(`将对前 <b>${n}</b> 条未标注资产按「坐落位置」调用${esc(pname)}地理编码解析坐标，<br>结果会<b>自动保存</b>，之后请人工核对点位是否准确。`)) return;
+    if (!await confirmDlg(`将对全部 <b>${n}</b> 条未标注资产按「坐落位置」调用${esc(pname)}地理编码解析坐标，<br>预计耗时较长，解析过程中可随时点「停止」；<br>已解析结果会<b>自动保存</b>，之后请人工核对点位是否准确。`)) return;
 
     try { await Geo.sdk(); } catch (e) {
       if (e.message === 'NO_CONFIG') this.showKeySetup(e);
@@ -709,20 +777,23 @@ const MapPage = {
 
     const items = [];
     let okCount = 0, failCount = 0;
+    let stopped = false;
 
     const dlg = modal({
       title: '批量地址解析',
       body: `<div id="bg-t" style="font-size:13px">正在解析 0 / ${n} …</div>
         <div style="margin-top:10px">${progressBar(0, n).outerHTML}</div>
         <div class="muted" id="bg-log" style="font-size:11.5px;margin-top:10px;max-height:180px;overflow:auto;line-height:1.7"></div>`,
-      footer: false,
+      buttons: [{ text: '停止', onClick: (c) => { stopped = true; c(); } }],
       maskClose: false,
+      onClose: () => { stopped = true; },
     });
     const title = $('#bg-t', dlg.body);
     const bar = $('.p', dlg.body);
     const log = $('#bg-log', dlg.body);
 
-    for (let i = 0; i < n; i++) {
+    // 软停止：循环头检查 stopped；正在进行的那一条请求会跑完并保存，之后退出
+    for (let i = 0; i < n && !stopped; i++) {
       const a = todo[i];
       let addr = String(a.location).trim();
       if (!/重庆/.test(addr)) addr = '重庆市' + addr.replace(/^.*?(省|市)/, '');
@@ -740,18 +811,22 @@ const MapPage = {
         failCount++;
         log.innerHTML += `<span style="color:var(--danger)">✕</span> ${esc(fmt.cut(a.name, 18))}（${esc(e.message || '失败')}）<br>`;
       }
-      title.textContent = `正在解析 ${i + 1} / ${n} …`;
-      bar.style.width = Math.round(((i + 1) / n) * 100) + '%';
+      const done = okCount + failCount;
+      title.textContent = `正在解析 ${done} / ${n} …`;
+      bar.style.width = Math.round((done / n) * 100) + '%';
       log.scrollTop = log.scrollHeight;
       await new Promise((r) => setTimeout(r, 120));
     }
 
+    // 即便中途停止，也把已成功解析的部分落库，避免白跑
     if (items.length) {
       try { await API.post('/api/assets/geo/batch', { items }); }
       catch (e) { toast(e.message, 'err'); }
     }
+    const wasStopped = stopped;   // close() 会触发 onClose 置 stopped，先取值
     dlg.close();
-    toast(`解析完成：成功 ${okCount} 条，失败 ${failCount} 条`, okCount ? 'ok' : 'warn');
+    const remain = todo.length - okCount;   // 失败 + 未处理部分仍未标注
+    toast(`${wasStopped ? '已停止' : '解析完成'}：成功 ${okCount} 条，失败 ${failCount} 条；仍有 ${remain} 条未标注`, okCount ? 'ok' : 'warn');
     this.load();
   },
 

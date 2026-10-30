@@ -9,6 +9,7 @@
     "build": "node tools/build.js",
     "db:init": "node tools/init-db.js",
     "db:migrate": "node tools/migrate-to-mysql.js",
+    "db:fixlen": "node tools/fix-column-lengths.js",
     "build:android": "node tools/build-android.js",
     "build:apk": "node tools/build-apk.js"
   },

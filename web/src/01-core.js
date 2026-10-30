@@ -144,6 +144,65 @@ function colorOf(map, key, i) {
   return map[key] || PALETTE[(i || 0) % PALETTE.length];
 }
 
+/* ------------------ 房产性质配色（地图点位按此着色） ------------------
+ * 口径（优先级从上到下，命中即返回）：
+ *   褐色 legacy：已拆除 / 入驻行政服务中心 / 勾选「历史遗留问题」
+ *   红色 idle  ：闲置
+ *   紫色 borrow：借用
+ *   黄色 rent  ：出租 或 出借
+ *   蓝色 office：自用 且 办公用途（用途=办公 或 分类=办公用房）
+ *   绿色 other ：其余
+ * 「历史遗留问题」是人工勾选的特殊标记，优先级最高，否则勾了也看不出来。
+ */
+const PROP_COLOR = {
+  legacy: '#8a5a2b', // 褐
+  idle: '#d92d20',   // 红
+  borrow: '#8b5cf6', // 紫
+  rent: '#eab308',   // 黄
+  office: '#2159d6', // 蓝
+  other: '#12a670',  // 绿
+};
+
+const PROP_LABEL = {
+  legacy: '已拆除 / 入驻中心 / 历史遗留',
+  idle: '闲置',
+  borrow: '借用',
+  rent: '出租出借',
+  office: '自用办公用房',
+  other: '其他',
+};
+
+/** 图例与样式的固定顺序（按业务优先级排列） */
+const PROP_KINDS = ['office', 'rent', 'borrow', 'idle', 'legacy', 'other'];
+
+/** 判定一条房产属于哪一类（返回 PROP_COLOR 的键） */
+function propertyKind(a) {
+  const o = a || {};
+  const st = String(o.useStatus || '').trim();
+  const pur = String(o.purpose || '').trim();
+  const cat = String(o.category || '').trim();
+  if (st === '已拆除' || st === '入驻行政服务中心' || String(o.historicalIssue || '').trim() === '是') return 'legacy';
+  if (st === '闲置') return 'idle';
+  if (st === '借用') return 'borrow';
+  if (st === '出租' || st === '出借') return 'rent';
+  if (st === '自用' && (pur === '办公' || cat === '办公用房')) return 'office';
+  return 'other';
+}
+
+/** 绑定「普通地图 / 卫星地图」分段控件（地图标注页与房产预览页共用） */
+function bindMapTypeSeg(scope, segId, getMap) {
+  const seg = typeof segId === 'string' ? $('#' + segId, scope) : segId;
+  if (!seg) return;
+  const sync = () => $$('.mp-seg-b', seg).forEach((b) => b.classList.toggle('on', b.dataset.t === (Geo.mapType || 'vector')));
+  $$('.mp-seg-b', seg).forEach((b) => on(b, 'click', () => {
+    const m = getMap && getMap();
+    if (!m) { toast('地图尚未就绪', 'warn'); return; }
+    if (!Geo.setMapType(m, b.dataset.t)) { toast('当前地图服务商暂不支持切换卫星图', 'warn'); return; }
+    sync();
+  }));
+  sync();
+}
+
 /* ------------------------------ 提示 ------------------------------ */
 
 function toast(msg, type, ms) {
@@ -223,7 +282,7 @@ function confirmDlg(msg, title) {
 /* ------------------------------ 接口 ------------------------------ */
 
 const API = (function () {
-  const DEFAULT_PORT = 8789;
+  const DEFAULT_PORT = 8789;   // 本项目端口（estate-admin 为 8787，同步代码时勿改）
   let base = localStorage.getItem('apiBase');
   if (!base) {
     base = (location.hostname === '127.0.0.1' || location.hostname === 'localhost') && location.port === String(DEFAULT_PORT)
@@ -331,6 +390,8 @@ const Session = {
   },
   /** 是否系统管理员（可见并管理全部单位） */
   isSysAdmin() { return !!this.user && this.user.role === 'admin'; },
+  /** 是否单位管理员（可维护本单位的报告参数） */
+  isUnitAdmin() { return !!this.user && this.user.role === 'unitadmin'; },
   /**
    * 当前用户所属单位名称（'' = 未绑定）。
    * 注意：非系统管理员未绑定单位时可见范围为空（与后端 org.js 一致），
@@ -359,43 +420,53 @@ const Session = {
 /* ------------------------------ 单位作用域 ------------------------------ */
 
 /**
- * Scope —— 全局「当前单位」作用域。左侧单位树点选后，看板 / 台账 / 地图 / 预览 / 导出
- * 均只显示该单位的数据。unit 为空串表示「全部单位」。
+ * Scope —— 全局「当前单位」作用域。左侧单位树点选后，报告 / 看板 / 台账 / 地图 / 预览 / 导出
+ * 均只显示该单位的数据，**且自动汇总其全部下级单位**（后端 unit 过滤按「本单位 + 全部下级」展开）。
+ * 没有「全部单位」这一档：unit 必须落在某个具体单位上（登录后默认选中可见范围的第一个单位）。
  * 非管理员（绑定了所属单位）只能看到并锁定在自己的单位，后端也会再兜一层过滤。
  */
 const Scope = {
-  unit: '',        // 当前查看单位名称；'' = 全部单位
+  unit: '',        // 当前查看单位名称；'' 仅表示尚未初始化（初始化后必然有值）
   tree: [],        // 层级树：[{ id, name, parent, level, path, children: [...] }]
   units: [],       // 可见单位名称（树的前序遍历，含数据中已出现但未登记的单位）
   counts: {},      // { 单位名: 资产条数 } 精确口径（含下级用 countTree）
+  shortNames: {},  // { 单位全称: 单位简称 } 左侧单位树显示简称；资产台账「所属单位」仍用全称
   total: 0,
   collapsed: false, // 整棵树折叠
   fold: {},        // { 单位 id: true } 单个节点折叠
   _subs: [],
 
   key() { return 'scopeUnit:' + (((Session.user || {}).id) || ''); },
-  /** 是否可切换到「全部单位」：仅系统管理员 */
-  canAll() { return Session.isSysAdmin(); },
-  label() { return this.unit || '全部单位'; },
+  /**
+   * 是否可切换到「全部单位」——**已取消**：现在任何角色都必须落在某个具体单位上
+   * （选中上级单位时数据自动汇总其全部下级）。保留方法仅为兼容历史调用。
+   */
+  canAll() { return false; },
+  label() { return this.unit || '（未选择单位）'; },
+  /** 树 / 面包屑上显示的名称：优先单位简称，未登记简称时回退全称 */
+  shortOf(name) { return this.shortNames[String(name || '')] || String(name || ''); },
 
   /** 登录/刷新后初始化：恢复上次选择，并拉取单位层级与数量 */
   async init() {
     const me = Session.user || {};
     const saved = localStorage.getItem(this.key());
     let u = saved == null ? '' : String(saved);
-    if (!this.canAll()) u = me.unit || '';
+    if (!Session.isSysAdmin()) u = me.unit || '';
     this.unit = u;
     this.collapsed = localStorage.getItem(this.key() + ':collapsed') === '1';
     try { this.fold = JSON.parse(localStorage.getItem(this.key() + ':fold') || '{}') || {}; }
     catch (e) { this.fold = {}; }
     await this.refresh();
-    if (!this.canAll()) this.unit = me.unit || '';
-    else if (this.unit && this.units.length && this.units.indexOf(this.unit) < 0) this.unit = ''; // 单位已删除
+    if (!Session.isSysAdmin()) this.unit = me.unit || '';
+    // 没有「全部单位」：未选 / 选择的单位已删除 → 默认落在可见范围的第一个单位
+    if (!this.unit || this.units.indexOf(this.unit) < 0) this.unit = this.units[0] || '';
+    if (this.unit) localStorage.setItem(this.key(), this.unit);
   },
 
   /** 拉取单位层级 + 可见范围内的单位分布数量 */
   async refresh() {
     try {
+      this.shortNames = {};
       const [us, st] = await Promise.all([API.get('/api/units'), API.get('/api/stats')]);
       const visible = us.visible ? new Set(us.visible) : null;
       let rows = (us.rows || []).filter((r) => !visible || visible.has(r.name));
@@ -410,6 +481,8 @@ const Scope = {
       const walk = (arr) => arr.forEach((n) => { this.units.push(n.name); walk(n.children || []); });
       walk(this.tree);
       this.counts = {};
+      // 简称映射（只记有简称的单位，取不到就用全称）
+      (us.rows || []).forEach((r) => { if (r.shortName) this.shortNames[r.name] = r.shortName; });
       (st.byUnit || []).forEach((x) => { this.counts[x.name] = x.count; });
       this.total = st.total || 0;
     } catch (e) {
@@ -462,10 +535,10 @@ const Scope = {
     return this.subtreeNames(name).reduce((s, n) => s + this.countOf(n), 0);
   },
 
-  /** 该单位是否可选（非系统管理员只能在本单位及下级之间切换） */
+  /** 该单位是否可选（空 = 已取消的「全部单位」，一律不可选） */
   canSelect(name) {
     const next = String(name || '');
-    if (!next) return this.canAll();
+    if (!next) return false;
     return this.units.indexOf(next) >= 0;
   },
 
@@ -499,7 +572,7 @@ const Scope = {
   emit() { this._subs.slice().forEach((f) => { try { f(); } catch (e) { console.error(e); } }); },
 
   reset() {
-    this.unit = ''; this.tree = []; this.units = []; this.counts = {};
+    this.unit = ''; this.tree = []; this.units = []; this.counts = {}; this.shortNames = {};
     this.total = 0; this.collapsed = false; this.fold = {}; this._subs = [];
   },
 };

@@ -98,6 +98,9 @@ const COL_DEFS = [
   { k: 'leasedIn', t: '租入借入', g: 'usage', w: 84, type: 'enum', cell: (a) => tagCell(a, { k: 'leasedIn' }) },
   { k: 'leaseTerm', t: '租入借入期限', g: 'usage', w: 160 },
   { k: 'leaseRent', t: '租入租金(元)', g: 'usage', w: 118, type: 'number', money: true, right: true, sort: 'leaseRent' },
+  { k: 'historicalIssue', t: '历史遗留问题', g: 'usage', w: 110, type: 'enum', cell: (a) => (String(a.historicalIssue || '') === '是'
+    ? '<span class="tag r">是</span>'
+    : (a.historicalIssue ? `<span class="tag n">${esc(a.historicalIssue)}</span>` : '<span class="muted">-</span>')) },
   { k: 'remark', t: '备注', g: 'usage', w: 200 },
 
   // ---------- 地图标注 ----------
@@ -351,7 +354,7 @@ Pages.assets = {
         p.set('pageSize', 'all');
       }
       try {
-        await downloadAuth('/api/export?format=xlsx&' + p.toString(), `房屋土地台账-${new Date().toISOString().slice(0, 10)}.xlsx`);
+        await downloadAuth('/api/export?format=xlsx&' + p.toString(), `房产土地台账-${new Date().toISOString().slice(0, 10)}.xlsx`);
         toast('已导出 Excel', 'ok');
       } catch (e) { toast(e.message, 'err'); }
     }

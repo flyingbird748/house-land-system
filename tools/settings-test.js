@@ -26,7 +26,19 @@ async function api(method, p, body, token) {
 
 (async () => {
   const T = (await api('POST', '/api/auth/login', { username: 'admin', password: 'admin123' })).data.token;
-  const V = (await api('POST', '/api/auth/login', { username: 'viewer', password: 'viewer123' })).data.token;
+  // 普通用户：库里没有演示账号就临时建一个（跑完删掉），避免依赖演示数据
+  let V = (await api('POST', '/api/auth/login', { username: 'viewer', password: 'viewer123' })).data.token;
+  let tmpViewerId = '';
+  if (!V) {
+    const units0 = ((await api('GET', '/api/units', undefined, T)).data || {}).rows || [];
+    const u0 = units0[0] || {};
+    const r = await api('POST', '/api/users',
+      { username: 'viewer', name: '自检浏览员', role: 'viewer', unit: u0.name || '', unitId: u0.id || '', password: 'viewer123' }, T);
+    if (r.data && r.data.user) {
+      tmpViewerId = r.data.user.id;
+      V = (await api('POST', '/api/auth/login', { username: 'viewer', password: 'viewer123' })).data.token;
+    }
+  }
   check('管理员登录', !!T);
 
   /* ---- 读取权限 ---- */
@@ -91,6 +103,9 @@ async function api(method, p, body, token) {
   await api('PUT', '/api/settings/map', { provider: origin.provider, keys: origin.keys, center: origin.center }, T);
   const fin = await api('GET', '/api/map/config', undefined, T);
   check('还原为原始配置', fin.data.map.provider === origin.provider, fin.data.map);
+
+  // 清理临时账号
+  if (tmpViewerId) await api('DELETE', '/api/users/' + tmpViewerId, null, T);
 
   console.log(`\n结果: ${pass} 通过 / ${fail} 失败`);
   process.exit(fail ? 1 : 0);

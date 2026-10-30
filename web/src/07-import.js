@@ -101,6 +101,8 @@ Pages.import = {
         Object.assign(ImportState, r, { fileName: file.name });
         ImportState.mapping = r.mapping.map((m) => m.key);
         ImportState.cols = r.mapping;
+        // 单位可能刚新建，先刷新一次单位列表，否则「默认所属单位」的候选里没有它
+        await Session.loadOptions(true).catch(() => {});
         renderStep2();
         renderStep3();
         toast(`解析完成，识别到 ${r.total} 条记录`, 'ok');
@@ -221,9 +223,22 @@ Pages.import = {
       // 只能向有写权限的单位导入（下级单位只读）
       const units = ((Session.options || {}).units || []).filter((u) => Session.canWriteUnit(u));
       const defUnit = Session.canWriteUnit(Scope.unit) ? Scope.unit : (Session.myUnit() || '');
+      const blocked = Number(ImportState.unitBlocked || 0);
+      const overLong = Number(ImportState.overLong || 0);
       const card = h(`<div class="card" style="margin-top:12px">
         <div class="card-h"><h3>③ 确认导入</h3></div>
         <div class="card-b">
+          ${overLong ? `<div class="set-note warn" style="margin-bottom:12px">
+            <b>有 ${overLong} 行的字段内容超过数据库长度上限</b>（常见于「产权证号」列塞了多个证号，或列对应关系选错）。<br>
+            这些行<b>仍会导入</b>，但超长部分会被截断。若「产权证号」这一列看着不对，请在上方「列对应关系」里改选正确的列。
+          </div>` : ''}
+          ${blocked ? `<div class="set-note warn" style="margin-bottom:12px">
+            <b>有 ${blocked} 行的「所属单位」不在你的可写范围内</b>，直接导入会把这些行全部跳过。<br>
+            解决办法：在下方「默认所属单位」里填写本次要导入的目标单位（行内单位不可写的记录会<b>自动改导到该单位</b>）；
+            若目标单位你也没有写权限，请改用该单位的管理员账号导入，或联系系统管理员。<br>
+            当前账号所属单位：<b>${esc(ImportState.myUnit || '（未绑定）')}</b>${ImportState.canAllUnits
+    ? '（系统管理员，可向任意单位导入）' : '（仅本单位可写，下级单位为只读）'}。
+          </div>` : ''}
           <div class="grid" style="grid-template-columns:1fr 1fr">
             <div class="field" style="margin:0">
               <label>导入模式</label>
@@ -275,7 +290,16 @@ Pages.import = {
             token: ImportState.token, mode, unit, mapping: ImportState.mapping,
           });
           res.className = '';
-          res.innerHTML = `<span style="color:var(--ok)">导入完成：新增 <b>${r.created}</b> 条，更新 <b>${r.updated}</b> 条，跳过 <b>${r.skipped}</b> 条。当前共 ${r.total} 条。</span>`;
+          const tgt = String(($('#im-unit', card) || {}).value || '').trim();
+          const skips = r.skips || [];
+          res.innerHTML = `<span style="color:var(--ok)">导入完成：新增 <b>${r.created}</b> 条，更新 <b>${r.updated}</b> 条，跳过 <b>${r.skipped}</b> 条。当前共 ${r.total} 条。</span>`
+            + ((r.notes || []).length ? `<br><span class="muted">${esc((r.notes || []).join('；'))}</span>` : '')
+            + (skips.length ? `<div style="margin-top:8px"><b>跳过明细</b>（最多列 5 条）：<ul style="margin:4px 0 0 18px;padding:0">${
+              skips.slice(0, 5).map((x) => `<li>第 ${x.row} 行${x.name ? `「${esc(x.name)}」` : ''}：${esc(x.reason)}</li>`).join('')
+            }</ul>${r.skipped > skips.length ? `<span class="muted">…其余 ${r.skipped - skips.length} 条原因相同</span>` : ''}</div>` : '')
+            + ((r.truncs || []).length ? `<div style="margin-top:8px"><b>超长明细</b>（已截断保存，最多列 5 条）：<ul style="margin:4px 0 0 18px;padding:0">${
+              (r.truncs || []).slice(0, 5).map((x) => `<li>第 ${x.row} 行${x.name ? `「${esc(x.name)}」` : ''}：${esc((x.fields || []).join('、'))}</li>`).join('')
+            }</ul>${r.truncated > (r.truncs || []).length ? `<span class="muted">…其余 ${r.truncated - (r.truncs || []).length} 条同类问题</span>` : ''}</div>` : '');
           toast('导入完成', 'ok');
           btn.textContent = '已完成';
           await Session.loadOptions(true);

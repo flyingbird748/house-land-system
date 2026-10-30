@@ -141,28 +141,40 @@ function ok(cond, msg) { if (!cond) throw new Error(msg); }
       ok(ok2, '刷新后正文丢失');
     });
 
-    await step('系统设置页出现「分析报告参数」卡片并可保存', async () => {
+    await step('系统设置页显示报告参数汇总（只读，无可编辑输入框）', async () => {
       await page.click('#nav a[data-k="settings"]');
-      await page.waitForSelector('#st-key', { timeout: 10000 });
-      const has = await page.evaluate(() => [...document.querySelectorAll('.card-h h3')].map((x) => x.textContent.trim()));
-      ok(has.some((t) => /分析报告参数/.test(t)), '未找到报告参数卡片：' + JSON.stringify(has));
+      await page.waitForSelector('table.tbl', { timeout: 10000 });
+      const titles = await page.evaluate(() => [...document.querySelectorAll('.card-h h3')].map((x) => x.textContent.trim()));
+      ok(titles.some((t) => /分析报告参数/.test(t)), '未找到报告参数卡片：' + JSON.stringify(titles));
       const n = await page.$$eval('[data-rp]', (els) => els.length);
-      ok(n === 5, '参数输入框数量应为 5，实际 ' + n);
-      await shot('settings-report.png');
-      await page.fill('[data-rp="asOf"]', '2026-06-30');
-      await page.click('#st-save');
-      await page.waitForTimeout(1200);
-      const saved = await page.evaluate(async () => (await API.get('/api/settings/report')).values.asOf);
-      ok(saved === '2026-06-30', '保存后 asOf = ' + saved);
+      ok(n === 0, '汇总视图不应有可编辑输入框，实际 ' + n);
+      const summary = await page.evaluate(async () => {
+        const r = await API.get('/api/settings/report');
+        return { mode: r.mode, rows: (r.rows || []).length, totals: r.totals };
+      });
+      ok(summary.mode === 'summary' && summary.rows > 0, '汇总数据异常：' + JSON.stringify(summary));
+      await shot('settings-report-summary.png');
     });
 
-    await step('保存参数后报告中的截止日期随之更新', async () => {
+    await step('单位参数变更后汇总与报告同步', async () => {
+      // 给「当前 Scope 单位」设参数（它在报告统计范围内），跑完按原值还原，不污染真实数据
+      const key = await page.evaluate(async () => {
+        const r = await API.get('/api/settings/report');
+        const hit = (r.rows || []).find((x) => x.name === Scope.unit) || (r.rows || [])[0];
+        return hit ? hit.key : '';
+      });
+      const before = await page.evaluate(async (k) => (await API.get('/api/settings/report?unit=' + encodeURIComponent(k))).values, key);
+      await page.evaluate(async (k) => { await API.put('/api/settings/report', { unit: k, asOf: '2026-06-30' }); }, key);
       await page.click('#nav a[data-k="report"]');
       await page.waitForSelector('#rp-body', { timeout: 10000 });
       await page.waitForTimeout(800);
       const txt = await page.evaluate(() => document.querySelector('#rp-body').innerText);
       ok(/2026年6月30日/.test(txt), '正文未出现 2026年6月30日');
-      await page.evaluate(async () => { await API.put('/api/settings/report', { asOf: '' }); });
+      // 还原原值（page.evaluate 只能传一个参数，必须打包成对象）
+      await page.evaluate(async (a) => {
+        const empty = !a.v || ['approvedStaff', 'actualStaff', 'deptCount', 'officeCount', 'asOf'].every((k) => !a.v[k]);
+        await API.put('/api/settings/report', empty ? { unit: a.k, reset: true } : Object.assign({ unit: a.k }, a.v));
+      }, { k: key, v: before });
     });
 
     await step('无控制台错误', async () => {

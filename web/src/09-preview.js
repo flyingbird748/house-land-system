@@ -34,28 +34,31 @@ function pvActiveIcon(color) {
 async function pvBatchGeocode(assets, onDone) {
   const todo = assets.filter((a) => !(Number.isFinite(a.lng) && Number.isFinite(a.lat)) && a.location);
   if (!todo.length) { toast('没有可用于解析的未标注资产', 'warn'); return; }
-  const n = Math.min(todo.length, 60);
+  const n = todo.length;   // 一次处理全部未标注资产（不再限制前 60 条）
   const pname = (Geo.cfg && Geo.cfg.providerName) || '地图服务';
-  if (!await confirmDlg(`将对前 <b>${n}</b> 条未标注资产按「坐落位置」调用${esc(pname)}地理编码解析坐标，<br>结果会<b>自动保存</b>，之后请人工核对点位是否准确。`)) return;
+  if (!await confirmDlg(`将对全部 <b>${n}</b> 条未标注资产按「坐落位置」调用${esc(pname)}地理编码解析坐标，<br>预计耗时较长，解析过程中可随时点「停止」；<br>已解析结果会<b>自动保存</b>，之后请人工核对点位是否准确。`)) return;
 
   try { await Geo.sdk(); } catch (e) { toast(e.message === 'NO_CONFIG' ? (e.msg || '地图服务未配置') : e.message, 'err'); return; }
 
   const items = [];
   let okCount = 0, failCount = 0;
+  let stopped = false;
 
   const dlg = modal({
     title: '批量地址解析',
     body: `<div id="bg-t" style="font-size:13px">正在解析 0 / ${n} …</div>
       <div style="margin-top:10px">${progressBar(0, n).outerHTML}</div>
       <div class="muted" id="bg-log" style="font-size:11.5px;margin-top:10px;max-height:180px;overflow:auto;line-height:1.7"></div>`,
-    footer: false,
+    buttons: [{ text: '停止', onClick: (c) => { stopped = true; c(); } }],
     maskClose: false,
+    onClose: () => { stopped = true; },
   });
   const title = $('#bg-t', dlg.body);
   const bar = $('.p', dlg.body);
   const log = $('#bg-log', dlg.body);
 
-  for (let i = 0; i < n; i++) {
+  // 软停止：循环头检查 stopped；在途的那条请求会跑完并保存，之后退出
+  for (let i = 0; i < n && !stopped; i++) {
     const a = todo[i];
     let addr = String(a.location).trim();
     if (!/重庆/.test(addr)) addr = '重庆市' + addr.replace(/^.*?(省|市)/, '');
@@ -73,18 +76,22 @@ async function pvBatchGeocode(assets, onDone) {
       failCount++;
       log.innerHTML += `<span style="color:var(--danger)">✕</span> ${esc(fmt.cut(a.name, 18))}（${esc(e.message || '失败')}）<br>`;
     }
-    title.textContent = `正在解析 ${i + 1} / ${n} …`;
-    bar.style.width = Math.round(((i + 1) / n) * 100) + '%';
+    const done = okCount + failCount;
+    title.textContent = `正在解析 ${done} / ${n} …`;
+    bar.style.width = Math.round((done / n) * 100) + '%';
     log.scrollTop = log.scrollHeight;
     await new Promise((r) => setTimeout(r, 120));
   }
 
+  // 即便中途停止，也把已成功解析的部分落库，避免白跑
   if (items.length) {
     try { await API.post('/api/assets/geo/batch', { items }); }
     catch (e) { toast(e.message, 'err'); }
   }
+  const wasStopped = stopped;   // close() 会触发 onClose 置 stopped，先取值
   dlg.close();
-  toast(`解析完成：成功 ${okCount} 条，失败 ${failCount} 条`, okCount ? 'ok' : 'warn');
+  const remain = todo.length - okCount;   // 失败 + 未处理部分仍未标注
+  toast(`${wasStopped ? '已停止' : '解析完成'}：成功 ${okCount} 条，失败 ${failCount} 条；仍有 ${remain} 条未标注`, okCount ? 'ok' : 'warn');
   if (onDone) await onDone();
 }
 
@@ -157,6 +164,12 @@ const PreviewPage = {
         <div class="pv-tip" id="pv-tip"></div>
         <div class="map-toolbar">
           <div class="map-box" id="pv-keybox" style="display:none"></div>
+          <div class="map-box">
+            <div class="mp-seg" id="pv-maptype">
+              <span class="mp-seg-b on" data-t="vector">普通地图</span>
+              <span class="mp-seg-b" data-t="satellite">卫星地图</span>
+            </div>
+          </div>
           <div class="map-box"><span class="muted" style="font-size:12px">鼠标移到点位查看简要信息 · 点击查看详情</span></div>
         </div>
         <div class="pv-mask" id="pv-mask" style="display:none"></div>
@@ -171,6 +184,7 @@ const PreviewPage = {
       self.load().then(() => self.refresh()).catch((e) => toast(e.message, 'err'));
     });
     on($('#pv-fit', page), 'click', () => self.fitAll());
+    bindMapTypeSeg(page, 'pv-maptype', () => self.map);
     on($('#pv-reset', page), 'click', () => {
       kw.value = ''; self.kw = ''; self.cat = 'all'; self.status = ''; self.hasTitle = '';
       $$('#pv-cats .chip', page).forEach((c) => c.classList.toggle('on', c.dataset.f === 'all'));
@@ -273,7 +287,7 @@ const PreviewPage = {
     }
     list.forEach((a) => {
       const it = h(`<div class="it done ${this.hoverId === a.id ? 'on' : ''}" data-id="${a.id}">
-        <div class="pin" style="color:${esc(colorOf(CAT_COLOR, a.category || '未填写', 0))}">◉</div>
+        <div class="pin" style="color:${PROP_COLOR[propertyKind(a)]}">◉</div>
         <div style="min-width:0;flex:1">
           <div class="nm ellip">${esc(a.name || '未命名资产')}</div>
           <div class="mt ellip">${esc(a.location || a.unit || '')}</div>
@@ -321,10 +335,12 @@ const PreviewPage = {
   renderLegend(list) {
     const box = $('#pv-legend', this.rootEl);
     if (!box) return;
-    const cats = [...new Set(list.map((a) => a.category || '未填写'))];
     clear(box);
-    cats.forEach((c, i) => {
-      box.appendChild(h(`<div class="li"><span class="dot" style="background:${esc(colorOf(CAT_COLOR, c, i))}"></span>${esc(c)}</div>`));
+    // 固定按「房产性质」分类出图例，并带上当前筛选结果里的数量
+    const cnt = {};
+    (list || []).forEach((a) => { const k = propertyKind(a); cnt[k] = (cnt[k] || 0) + 1; });
+    PROP_KINDS.forEach((k) => {
+      box.appendChild(h(`<div class="li"><span class="dot" style="background:${PROP_COLOR[k]}"></span>${esc(PROP_LABEL[k])} <span class="muted">${cnt[k] || 0}</span></div>`));
     });
   },
 
@@ -338,7 +354,7 @@ const PreviewPage = {
     mask.appendChild(h(`<div>
       <div class="ic">⌖</div>
       <div class="t">还没有已标注的点位</div>
-      <div class="s">共 ${this.assets.length} 条房屋土地数据，均未完成地图标注。<br>可先按「坐落位置」自动解析坐标，或到地图标注页逐条打点。</div>
+      <div class="s">共 ${this.assets.length} 条房产土地数据，均未完成地图标注。<br>可先按「坐落位置」自动解析坐标，或到地图标注页逐条打点。</div>
       <div class="a">
         ${Session.can('geo') ? '<button class="btn pri sm" id="pv-m-geo">一键地址解析</button>' : ''}
         <button class="btn sm" id="pv-m-go">前往地图标注</button>
@@ -405,23 +421,23 @@ const PreviewPage = {
     if (!this.markers) return;
     const list = this.filtered();
 
-    const cats = [...new Set(list.map((a) => a.category || '未填写'))];
+    // 点位按「房产性质」着色；每类两套样式：常态 + 悬停高亮
     const styles = {};
-    cats.forEach((c, i) => {
-      const color = colorOf(CAT_COLOR, c, i);
-      styles['s' + i] = { src: markerIcon(color), width: 26, height: 34, anchorX: 13, anchorY: 34 };
-      styles['a' + i] = { src: pvActiveIcon(color), width: 36, height: 48, anchorX: 18, anchorY: 48 };
+    PROP_KINDS.forEach((k) => {
+      const color = PROP_COLOR[k];
+      styles['s' + k] = { src: markerIcon(color), width: 26, height: 34, anchorX: 13, anchorY: 34 };
+      styles['a' + k] = { src: pvActiveIcon(color), width: 36, height: 48, anchorX: 18, anchorY: 48 };
     });
 
     const hid = this.hoverId;
     this.geoms = list.map((a) => {
-      const i = cats.indexOf(a.category || '未填写');
+      const k = propertyKind(a);
       return {
         id: a.id,
-        styleId: a.id === hid ? 'a' + i : 's' + i,
+        styleId: a.id === hid ? 'a' + k : 's' + k,
         position: { lat: a.lat, lng: a.lng },
-        _base: 's' + i,
-        _on: 'a' + i,
+        _base: 's' + k,
+        _on: 'a' + k,
       };
     });
 

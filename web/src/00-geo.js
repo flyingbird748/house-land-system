@@ -102,6 +102,11 @@ const TMapAdapter = {
     if (Number.isFinite(zoom)) map.setZoom(zoom);
   },
   setZoom(map, z) { map.setZoom(z); },
+  /** 底图切换：vector=矢量（普通）；satellite=卫星影像。官方文档：setBaseMap(BaseMap|BaseMap[]) */
+  setMapType(map, type) {
+    try { map.setBaseMap({ type: type === 'satellite' ? 'satellite' : 'vector' }); return true; }
+    catch (e) { return false; }
+  },
   fitBounds(map, pts, padding) {
     const TMap = window.TMap;
     if (!pts.length) return;
@@ -300,6 +305,17 @@ const TiandituAdapter = {
     else map.panTo(new window.T.LngLat(c.lng, c.lat));
   },
   setZoom(map, z) { map.setZoom(z); },
+  /** 底图切换：TMAP_NORMAL_MAP 矢量 / TMAP_SATELLITE_MAP 卫星影像 */
+  setMapType(map, type) {
+    try {
+      const want = type === 'satellite'
+        ? (window.TMAP_SATELLITE_MAP || window.TMAP_TYPE_SATELLITE)
+        : (window.TMAP_NORMAL_MAP || window.TMAP_TYPE_NORMAL);
+      if (want === undefined || typeof map.setMapType !== 'function') return false;
+      map.setMapType(want);
+      return true;
+    } catch (e) { return false; }
+  },
   fitBounds(map, pts, padding) {
     const T = window.T;
     if (!pts.length) return;
@@ -529,8 +545,15 @@ const GeoAdapters = { tmap: TMapAdapter, tianditu: TiandituAdapter };
 
 /* ------------------------------ 统一入口 ------------------------------ */
 
+/* 底图类型偏好（普通矢量 / 卫星影像）：存在浏览器本地，两个地图页面共用 */
+const LS_MAP_TYPE = 'wbMapType';
+function loadMapType() {
+  try { return localStorage.getItem(LS_MAP_TYPE) === 'satellite' ? 'satellite' : 'vector'; } catch (e) { return 'vector'; }
+}
+
 const Geo = {
   cfg: null,
+  mapType: loadMapType(),
   _sdkPromise: null,
   _sdkProvider: null,
   _cfgAt: 0,
@@ -604,7 +627,23 @@ const Geo = {
   fromMap(lat, lng) { return this.adapter().fromMap(lat, lng); },
 
   /* ---- 地图 ---- */
-  createMap(divId, view) { return this.adapter().createMap(divId, view || this.center()); },
+  createMap(divId, view) {
+    const m = this.adapter().createMap(divId, view || this.center());
+    try { this.applyMapType(m); } catch (e) { /* 忽略 */ }
+    return m;
+  },
+  /** 把当前底图偏好（普通/卫星）套到地图上；适配器不支持时返回 false */
+  applyMapType(map) {
+    const ad = this.adapter();
+    if (!map || typeof ad.setMapType !== 'function') return false;
+    return !!ad.setMapType(map, this.mapType || 'vector');
+  },
+  /** 切换底图并记住选择，下次进入地图页仍保持 */
+  setMapType(map, type) {
+    this.mapType = type === 'satellite' ? 'satellite' : 'vector';
+    try { localStorage.setItem(LS_MAP_TYPE, this.mapType); } catch (e) { /* 忽略 */ }
+    return this.applyMapType(map);
+  },
   setCenter(map, lat, lng) { this.adapter().setCenter(map, lat, lng); },
   panTo(map, lat, lng, zoom) { this.adapter().panTo(map, lat, lng, zoom); },
   setZoom(map, z) { this.adapter().setZoom(map, z); },

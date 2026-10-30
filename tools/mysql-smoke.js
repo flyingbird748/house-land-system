@@ -169,11 +169,13 @@ async function main() {
 
   console.log('\n[10] 系统设置');
   r = await api('GET', '/api/settings/report');
-  check('报告参数读取', r.code === 200 && r.json.params);
-  r = await api('PUT', '/api/settings/report', { actualStaff: 88 });
-  check('报告参数保存', r.code === 200 && Number(r.json.values.actualStaff) === 88);
+  check('报告参数汇总读取', r.code === 200 && r.json.mode === 'summary' && Array.isArray(r.json.rows), r.code);
+  r = await api('PUT', '/api/settings/report', { unit: unitId, actualStaff: 88 });
+  check('按单位保存报告参数', r.code === 200 && Number(r.json.values.actualStaff) === 88, r.code);
   r = await api('GET', '/api/settings/report');
-  check('报告参数回落库', Number(r.json.values.actualStaff) === 88);
+  check('汇总合计含该单位值', Number((r.json.totals || {}).actualStaff) >= 88, JSON.stringify(r.json.totals));
+  r = await api('PUT', '/api/settings/report', { unit: unitId, reset: true });
+  check('清除单位参数', r.code === 200 && r.json.values.actualStaff === '', JSON.stringify(r.json.values));
   r = await api('GET', '/api/map/config');
   check('地图配置读取', r.code === 200 && r.json.map);
 

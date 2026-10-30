@@ -1,6 +1,6 @@
 'use strict';
 /**
- * 房屋土地信息系统 —— 后端服务
+ * 房产土地信息管理系统 —— 后端服务
  * 零第三方依赖，仅使用 Node 内置模块。
  */
 const http = require('http');
@@ -15,6 +15,7 @@ const org = require('./lib/org.js');
 const schema = require('./lib/schema.js');
 const mapcfg = require('./lib/mapconfig.js');
 const reportcfg = require('./lib/reportcfg.js');
+const backup = require('./lib/backup.js');
 const report = require('./lib/report.js');
 const images = require('./lib/images.js');
 const time = require('./lib/time.js');
@@ -37,6 +38,7 @@ const WEB_DIR = path.join(ROOT, 'web');
  */
 async function bootstrap() {
   await store.initSecret();
+  await mysqldb.loadLimits();   // 字段长度上限（写入前截断超长文本，避免 Data too long 直接 500）
   await orgcache.refresh();
   await auth.ensureDefaultUsers();
   await auth.ensureUnitAdminDemo(); // 已存在的系统补一个单位管理员示例账号
@@ -182,6 +184,37 @@ function sanitizeAsset(input, base) {
   return out;
 }
 
+/**
+ * 找出一条资产里超过数据库列长度的字段。
+ * 用于导入前预检与结果提示——超长内容写入时会被截断，必须让用户知道，
+ * 否则会出现「导进去了但证号少了一截」这种更难查的问题。
+ */
+function overLongFields(rec) {
+  const lim = mysqldb.limitsOf('assets');
+  const out = [];
+  for (const f of schema.FIELDS) {
+    if (!(f.key in rec)) continue;
+    const v = rec[f.key];
+    if (v === null || v === undefined || v === '') continue;
+    const max = lim[mysqldb.snake(f.key)];
+    if (!max) continue;
+    const s = typeof v === 'string' ? v : String(v);
+    if (s.length > max) out.push({ key: f.key, label: f.label, len: s.length, max });
+  }
+  return out;
+}
+/** 把数据库原始异常翻译成人话（重点处理「字段超长」） */
+function serverErrMessage(e) {
+  const msg = (e && e.message) || String(e);
+  if (/Data too long for column/i.test(msg)) {
+    const m = /column '([^']+)'/i.exec(msg);
+    const col = m ? m[1] : '';
+    const fld = col ? schema.FIELD_MAP.get(mysqldb.camel(col)) : null;
+    return `字段「${fld ? fld.label : col || '未知'}」的内容超出数据库长度上限，请精简后再试（${msg}）`;
+  }
+  if (e && (e.code === 'ER_DATA_TOO_LONG' || e.code === 'ER_TRUNCATED_WRONG_VALUE')) return mysqldb.friendlyError(e);
+  return msg;
+}
 async function findById(id) { return repo.assets.byId(id); }
 
 /* ------------------------------ 路由 ------------------------------ */
@@ -379,6 +412,24 @@ route('DELETE', /^\/api\/users\/([^/]+)$/, async (req, res, m) => {
 /* ---- 单位管理（层级：上级 / 下级） ---- */
 
 /** 统一的单位行（含层级信息）；资产条数由数据层 GROUP BY 得出 */
+/**
+ * 单位简称校验：必填、长度不超 60、全库唯一。
+ * 未填写时（历史数据 / 其它调用方）回退成全称，保证老数据也能正常显示。
+ */
+async function pickShortName(body, fullName, excludeId, strict) {
+  const raw = String((body && body.shortName) || '').trim();
+  // strict：调用方显式传了 shortName（新增/编辑表单），此时空值就是「没填」，必须报错；
+  // 非 strict：历史调用方没这个概念（如导入时自动登记单位），回退成全称，保证不出现空简称。
+  if (!raw && strict) return { error: '单位简称不能为空' };
+  const value = raw || String(fullName || '').trim();
+  if (!value) return { error: '单位简称不能为空' };
+  if (value.length > 60) return { error: '单位简称请控制在 60 字以内' };
+  const dup = (await repo.units.list())
+    .find((x) => String(x.shortName || x.short_name || '').trim() === value && String(x.id) !== String(excludeId || ''));
+  if (dup) return { error: `单位简称「${value}」已被「${dup.name}」占用` };
+  return { value };
+}
+
 async function unitRows(me) {
   const rows = org.treeRows(null);
   const assetCount = await repo.units.assetCounts();
@@ -403,11 +454,17 @@ route('POST', /^\/api\/units$/, async (req, res) => {
   const name = String(b.name || '').trim();
   if (!name) return fail(res, 400, '单位名称不能为空');
   if (await repo.units.existsName(name)) return fail(res, 400, '该单位已存在');
+  // 单位简称：左侧单位树显示用，必填且全库唯一（避免树上出现两个同名节点）
+  const shortName = await pickShortName(b, name, '', Object.prototype.hasOwnProperty.call(b, 'shortName'));
+  if (shortName.error) return fail(res, 400, shortName.error);
   const parentId = String(b.parent || '');
   if (parentId && !org.unitById(parentId)) return fail(res, 400, '上级单位不存在');
   const u = {
-    id: await store.nextId('unit'), name, code: String(b.code || ''),
-    parent: parentId, sort: (await repo.units.count()) + 1,
+    id: await store.nextId('unit'), name, shortName: shortName.value, code: String(b.code || ''),
+    parent: parentId,
+    // 取同级现有最大序号 + 1（用「条数 + 1」会和既有 sort 撞号，顺序就乱了）
+    sort: (await repo.units.list()).filter((x) => String(x.parent || '') === parentId)
+      .reduce((mx, x) => Math.max(mx, Number(x.sort) || 0), 0) + 1,
   };
   await repo.units.create(u);
   await orgcache.refresh(); // 单位缓存变了，权限树要跟着变
@@ -421,28 +478,85 @@ route('PUT', /^\/api\/units\/([^/]+)$/, async (req, res, m) => {
   const u = org.unitById(m[1]);
   if (!u) return fail(res, 404, '单位不存在');
   let b; try { b = JSON.parse((await readBody(req, 8192)).toString('utf8')); } catch (e) { return fail(res, 400, '请求格式错误'); }
+  // 先在局部变量里累积新值，全部校验通过后才落库；不就地修改缓存对象 u
+  let name = u.name;
+  let renamed = false;
   if (b.name !== undefined) {
-    const name = String(b.name || '').trim();
+    name = String(b.name || '').trim();
     if (!name) return fail(res, 400, '单位名称不能为空');
     if (await repo.units.existsName(name, u.id)) return fail(res, 400, '该单位已存在');
-    const old = u.name;
-    // 改名需同步历史数据中的单位名（资产与用户，同一事务）
-    if (name !== old) await repo.units.renameCascade(old, name, u.id);
-    u.name = name;
+    renamed = name !== u.name;
   }
-  if (b.code !== undefined) u.code = String(b.code || '');
-  if (b.sort !== undefined) u.sort = Number(b.sort) || 0;
+  let shortName = u.shortName;
+  if (b.shortName !== undefined) {
+    const sn = await pickShortName(b, name, u.id, true);
+    if (sn.error) return fail(res, 400, sn.error);
+    shortName = sn.value;
+  }
+  let code = u.code, sort = u.sort, parent = u.parent;
+  if (b.code !== undefined) code = String(b.code || '');
+  if (b.sort !== undefined) sort = Number(b.sort) || 0;
   if (b.parent !== undefined) {
     const pid = String(b.parent || '');
     if (pid === u.id) return fail(res, 400, '上级单位不能是自己');
     if (pid && !org.unitById(pid)) return fail(res, 400, '上级单位不存在');
     if (pid && org.isDescendant(u, pid)) return fail(res, 400, '不能把上级单位设为自己的下级单位');
-    u.parent = pid;
+    parent = pid;
   }
-  await repo.units.update(m[1], { name: u.name, code: u.code, sort: u.sort, parent: u.parent });
+  const patch = { name, shortName, code, sort, parent };
+  let synced = { assets: 0, users: 0 };
+  if (renamed) {
+    // 改名 + 级联更新资产/用户 + 更新单位表，全部在同一事务内完成
+    synced = await repo.units.renameUnitFull(m[1], u.name, name, u.id, patch);
+  } else {
+    await repo.units.update(m[1], patch);
+  }
   await orgcache.refresh();
-  await store.log(me, '修改单位', u.name, u.parent ? `上级：${(org.unitById(u.parent) || {}).name || ''}` : '顶级单位');
-  ok(res, { unit: u });
+  const syncNote = renamed ? `；同步更新资产 ${synced.assets} 条、用户 ${synced.users} 个的「所属单位」` : '';
+  const detail = renamed
+    ? `「${u.name}」→「${name}」${syncNote}`
+    : (parent ? `上级：${(org.unitById(parent) || {}).name || ''}` : '顶级单位');
+  await store.log(me, '修改单位', name, detail);
+  ok(res, { unit: Object.assign({}, u, patch), renamed, syncedAssets: synced.assets, syncedUsers: synced.users });
+});
+
+/* ---- 单位排序（仅系统管理员）：同级内上移 / 下移 / 置顶 / 置底 ---- */
+route('POST', /^\/api\/units\/sort$/, async (req, res) => {
+  const me = await requirePerm(req, res, 'unit'); // 单位层级仅系统管理员可维护
+  if (!me) return;
+  let b; try { b = JSON.parse((await readBody(req, 8192)).toString('utf8')); } catch (e) { return fail(res, 400, '请求格式错误'); }
+  const u = org.unitById(String(b.id || ''));
+  if (!u) return fail(res, 404, '单位不存在，请刷新后重试');
+  const bySort = (a, b2) => (a.sort || 0) - (b2.sort || 0) || String(a.name).localeCompare(String(b2.name), 'zh-CN');
+  const all = await repo.units.list();
+  const sibs = all.filter((x) => String(x.parent || '') === String(u.parent || '')).sort(bySort);
+  const idx = sibs.findIndex((x) => x.id === u.id);
+  if (idx < 0) return fail(res, 400, '该单位不在同级列表中，请刷新后重试');
+
+  let next = idx;
+  const dir = String(b.dir || '').trim();
+  const dirs = { up: idx - 1, down: idx + 1, top: 0, bottom: sibs.length - 1 };
+  if (dir) {
+    if (!(dir in dirs)) return fail(res, 400, '参数错误：dir 只能是 up / down / top / bottom');
+    next = dirs[dir];
+  } else if (b.to !== undefined && b.to !== null && b.to !== '') {
+    next = Number(b.to) - 1;
+    if (!Number.isFinite(next)) return fail(res, 400, '参数错误：to 必须是数字');
+  } else {
+    return fail(res, 400, '参数错误：需要 dir 或 to');
+  }
+  next = Math.min(sibs.length - 1, Math.max(0, next));
+  if (next === idx) { ok(res, { moved: false, index: idx }); return; }
+
+  const ordered = sibs.slice();
+  ordered.splice(idx, 1);
+  ordered.splice(next, 0, sibs[idx]);
+  // 同级重新编号：避免历史 sort 值交叉导致顺序来回跳
+  for (let i = 0; i < ordered.length; i++) await repo.units.update(ordered[i].id, { sort: i + 1 });
+  await orgcache.refresh();
+  const pName = u.parent ? ((org.unitById(u.parent) || {}).name || '') : '顶级单位';
+  await store.log(me, '调整单位排序', u.name, `在「${pName}」下：第 ${idx + 1} 位 → 第 ${next + 1} 位`);
+  ok(res, { moved: true, index: next, count: ordered.length });
 });
 
 route('DELETE', /^\/api\/units\/([^/]+)$/, async (req, res, m) => {
@@ -653,6 +767,37 @@ route('GET', /^\/api\/images$/, async (req, res) => {
   ok(res, { map: await images.groupBy(allow), max: images.MAX_COUNT, maxSize: images.MAX_SIZE });
 });
 
+/* ---- 行政区划边界：按单位取对应区县的边界，供地图勾绘分界线 ---- */
+route('GET', /^\/api\/geo\/district$/, async (req, res) => {
+  const me = await requirePerm(req, res, 'read');
+  if (!me) return;
+  const q = new URL(req.url, 'http://localhost').searchParams;
+  const unit = String(q.get('unit') || '').trim();
+  // 未指定单位时退化为当前账号所属单位（含其下级）
+  const names = unit
+    ? (org.namesOfName(unit) || [unit])
+    : (org.namesOfName(me.unit || '') || (me.unit ? [me.unit] : []));
+  const seen = new Set();
+  const targets = [];
+  (names || []).forEach((n) => {
+    const d = mapcfg.parseUnitDistrict(n);
+    if (!d.name) return;
+    const key = d.city + '|' + d.name;
+    if (seen.has(key)) return;
+    seen.add(key);
+    targets.push(d);
+  });
+  const districts = [];
+  for (const t of targets) {
+    const r = await mapcfg.district(t.name, { city: t.city, maxOffset: 500 });
+    districts.push({
+      city: t.city, name: t.name, ok: !!r.ok,
+      msg: r.msg || '', rings: r.rings || [], source: r.source || '',
+    });
+  }
+  ok(res, { unit, districts });
+});
+
 /* ---- 地图标注 ---- */
 route('PUT', /^\/api\/assets\/([^/]+)\/geo$/, async (req, res, m) => {
   const me = await requirePerm(req, res, 'geo');
@@ -758,28 +903,112 @@ route('GET', /^\/api\/report$/, async (req, res) => {
   list.forEach((a) => { const n = String(a.unit || ''); if (n && unitNames.indexOf(n) < 0) unitNames.push(n); });
   const scopeLabel = String(u.searchParams.get('unit') || '').trim()
     || (unitNames.length === 1 ? unitNames[0] : (unitNames.length ? '多个单位' : '全部单位'));
-  const r = await report.build(list, { unitNames, scopeLabel, params: {} });
+  // 报告参数 = 统计范围内各单位参数之和（各单位自行维护），全部为空则走引擎兜底推算
+  const rp = await reportcfg.resolve({ unit: u.searchParams.get('unit'), unitNames });
+  const r = await report.build(list, { unitNames, scopeLabel, params: rp.params });
+  r.meta = Object.assign({}, r.meta, {
+    paramScope: rp.source,         // 'unit' 单单位 | 'sum' 多单位合计 | 'none' 无参数（推算）
+    paramUnit: rp.unitName || '',
+    paramCount: rp.count || 0,
+  });
   ok(res, r);
 });
 
-/* ---- 系统设置：分析报告参数 ---- */
+/* ---- 报告参数：系统管理员看各单位汇总（只读），单位管理员维护本单位 ---- */
 route('GET', /^\/api\/settings\/report$/, async (req, res) => {
-  const me = await requireSysAdmin(req, res);
+  const me = await requireAuth(req, res);
   if (!me) return;
-  ok(res, await reportcfg.view());
+  const isAdmin = org.isSysAdmin(me);
+  if (!isAdmin && me.role !== 'unitadmin') return fail(res, 403, '仅系统管理员或单位管理员可查看报告参数');
+  const u = new URL(req.url, 'http://localhost');
+  const v = await reportcfg.viewFor(me, (u.searchParams.get('unit') || '').trim());
+  if (!v) return fail(res, 403, '账号未绑定单位，无法维护报告参数');
+  ok(res, v);
 });
 
 route('PUT', /^\/api\/settings\/report$/, async (req, res) => {
-  const me = await requireSysAdmin(req, res);
+  const me = await requireAuth(req, res);
   if (!me) return;
+  const isAdmin = org.isSysAdmin(me);
+  if (!isAdmin && me.role !== 'unitadmin') return fail(res, 403, '仅单位管理员可维护本单位的报告参数');
   let b; try { b = JSON.parse((await readBody(req, 8192)).toString('utf8')); } catch (e) { return fail(res, 400, '请求格式错误'); }
-  const before = await reportcfg.get();
-  const next = await reportcfg.set(b || {});
+
+  // 维护对象：系统管理员可指定任一单位；单位管理员固定为本单位
+  let unitKey = String((b && b.unit) || '').trim();
+  let unitName = '';
+  if (!isAdmin) {
+    const mine = org.unitOfUser(me);
+    if (!mine) return fail(res, 403, '账号未绑定单位，无法维护报告参数');
+    if (unitKey && unitKey !== mine.id) return fail(res, 403, '只能维护本单位的报告参数');
+    unitKey = mine.id;
+  }
+  if (!unitKey) return fail(res, 400, '请指定要维护的单位（参数由各单位分别维护，系统设置只做汇总）');
+  unitName = await reportcfg.nameOfKey(unitKey);
+  // 清除（reset）要允许针对「单位已删除、参数残留」的孤儿条目，否则这条设置永远清不掉
+  if (!unitName && !(b && b.reset)) return fail(res, 400, '单位不存在，请刷新后重试');
+
+  const before = await reportcfg.getUnit(unitKey);
+  const next = (b && b.reset)
+    ? await reportcfg.resetUnit(unitKey)
+    : await reportcfg.setUnit(unitKey, b || {});
   const changed = reportcfg.PARAMS
     .filter((p) => String(next[p.key]) !== String(before[p.key]))
     .map((p) => `${p.label}：${before[p.key] === '' ? '（空）' : before[p.key]} → ${next[p.key] === '' ? '（空）' : next[p.key]}`);
-  await store.log(me, '修改系统设置', '分析报告参数', changed.join('；') || '无变化');
-  ok(res, { values: next });
+  await store.log(me, '修改报告参数', unitName, changed.join('；') || '无变化');
+  ok(res, { values: next, unitKey, unitName, mode: 'unit' });
+});
+
+/* ---- 数据备份与恢复（系统设置） ---- */
+
+/** 备份/恢复资格：系统管理员、单位管理员（与系统设置页可见性一致） */
+function checkBackupPerm(me) {
+  return org.isSysAdmin(me) || me.role === 'unitadmin';
+}
+
+route('GET', /^\/api\/backup$/, async (req, res) => {
+  const me = await requireAuth(req, res);
+  if (!me) return;
+  if (!checkBackupPerm(me)) return fail(res, 403, '仅系统管理员或单位管理员可备份数据');
+  const u = new URL(req.url, 'http://localhost');
+
+  let payload;
+  try {
+    payload = await backup.build(me, u.searchParams.get('unit'));
+  } catch (e) {
+    return fail(res, e.status || 400, e.message);
+  }
+
+  // 文件名：backup-<范围>-<日期>.json（中文用 RFC 5987 的 filename* 编码）
+  const stamp = time.todayDate().replace(/-/g, '');
+  const tag = String(payload.scope.unit || '全部单位').replace(/[\\/:*?"<>|\s]+/g, '');
+  const fname = `backup-${tag}-${stamp}.json`;
+  const buf = Buffer.from(JSON.stringify(payload, null, 2), 'utf8');
+  res.writeHead(200, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Content-Length': buf.length,
+    'Content-Disposition': `attachment; filename="backup-${stamp}.json"; filename*=UTF-8''${encodeURIComponent(fname)}`,
+    'Cache-Control': 'no-store',
+    'Access-Control-Allow-Origin': '*',
+  });
+  res.end(buf);
+  await store.log(me, '备份数据', payload.scope.label || '全部单位',
+    `资产 ${payload.counts.assets} 条 / 单位 ${payload.counts.units} 个 / 用户 ${payload.counts.users} 个`);
+});
+
+route('POST', /^\/api\/restore$/, async (req, res) => {
+  const me = await requireAuth(req, res);
+  if (!me) return;
+  if (!checkBackupPerm(me)) return fail(res, 403, '仅系统管理员或单位管理员可恢复数据');
+  let b;
+  try { b = JSON.parse((await readBody(req, 256 * 1024 * 1024)).toString('utf8')); }
+  catch (e) { return fail(res, 400, '备份文件过大或格式错误'); }
+  try {
+    const r = await backup.restore(me, (b && b.payload) || b, { mode: (b && b.mode) || 'merge' });
+    await store.log(me, '恢复数据', `${r.scopeLabel}（${r.mode === 'replace' ? '覆盖' : '合并'}）`, r.summary);
+    ok(res, r);
+  } catch (e) {
+    fail(res, e.status || 400, e.message);
+  }
 });
 
 /* ---- 枚举选项（含数据中已出现的值） ---- */
@@ -946,7 +1175,48 @@ route('POST', /^\/api\/import\/preview$/, async (req, res) => {
   // 校验
   const seen = new Map();
   const issues = [];
+
+  /**
+   * 单位预检（放在最前面，因为它最致命）：
+   *   · 行内「所属单位」不在本人可写范围 → 导入时整行会被跳过，这里提前标红；
+   *   · 单位名没在「单位管理」里登记 → 提醒（系统管理员会按该名称建资产，可能出现同名不同写法）。
+   */
+  const writable = org.writableUnitNames(me);       // null = 系统管理员不限
+  const knownUnits = new Set((await repo.units.list()).map((u) => String(u.name)));
+  let unitBlocked = 0;
+  records.forEach((r) => {
+    const u = String(r.unit || '').trim();
+    if (!u) return; // 空单位会由「默认所属单位」或本人所属单位兜底
+    if (writable && !writable.has(u)) {
+      unitBlocked++;
+      const why = writable.size === 0
+        ? '你的账号没有绑定所属单位（请联系系统管理员在「用户管理」里给该账号指定单位）'
+        : `所属单位「${u}」不在你的可写范围内（${org.canReadUnit(me, u) ? '下级单位为只读' : '不是你管辖的单位'}）`;
+      issues.push({
+        row: r._row, level: 'error',
+        msg: why + '，该行会被跳过。解决办法：在下方「默认所属单位」里填写你要导入的目标单位，或改用有该单位写权限的账号导入。',
+      });
+      return;
+    }
+    if (!knownUnits.has(u)) {
+      issues.push({
+        row: r._row, level: 'warn',
+        msg: `所属单位「${u}」尚未在「单位管理」中登记，导入后会按这个名称建立资产（可与已登记单位对不上）。`,
+      });
+    }
+  });
+
+  let overLong = 0;   // 字段内容超过数据库长度上限的行数
   records.forEach((r, i) => {
+    const ol = overLongFields(r);
+    if (ol.length) {
+      overLong++;
+      issues.push({
+        row: r._row, level: 'warn',
+        msg: `字段内容超出长度上限，导入时会被截断：${ol.map((x) => `${x.label}（${x.len} 字 > 上限 ${x.max} 字）`).join('、')}。`
+          + `若「${ol[0].label}」这一列看着不像证号/名称，请在上方「列对应关系」里改选正确的列。`,
+      });
+    }
     if (!r.name) issues.push({ row: r._row, level: 'warn', msg: '资产名称为空（将用系统内名称或编号兜底）' });
     const no = String(r.assetNo || '').trim();
     if (no) {
@@ -981,6 +1251,10 @@ route('POST', /^\/api\/import\/preview$/, async (req, res) => {
     skipped,
     issues: issues.slice(0, 200),
     issueCount: issues.length,
+    unitBlocked,          // 因单位不可写、预计会被跳过的行数
+    overLong,              // 字段内容超长、导入时会被截断的行数
+    myUnit: (org.unitOfUser(me) || {}).name || '',
+    canAllUnits: !writable,
   });
 });
 
@@ -1013,8 +1287,10 @@ route('POST', /^\/api\/import\/commit$/, async (req, res) => {
   if (defaultUnit && !(await repo.units.existsName(defaultUnit))) {
     if (!org.isSysAdmin(me)) return fail(res, 400, `单位「${defaultUnit}」尚未登记，请联系系统管理员在单位管理中登记`);
     await repo.units.create({
-      id: await store.nextId('unit'), name: defaultUnit, code: '', parent: '',
-      sort: (await repo.units.count()) + 1,
+      id: await store.nextId('unit'), name: defaultUnit, shortName: defaultUnit, code: '', parent: '',
+      // 导入时自动登记的单位一律挂在顶级，序号取顶级现有最大值 + 1
+      sort: (await repo.units.list()).filter((x) => !x.parent)
+        .reduce((mx, x) => Math.max(mx, Number(x.sort) || 0), 0) + 1,
     });
     await orgcache.refresh();
   }
@@ -1035,40 +1311,98 @@ route('POST', /^\/api\/import\/commit$/, async (req, res) => {
   const byNo = new Map();
   for (const a of await repo.assets.byAssetNos(nos)) byNo.set(String(a.assetNo), a);
 
-  let created = 0, updated = 0, skipped = 0;
+  let created = 0, updated = 0, skipped = 0, unitFallback = 0, truncated = 0;
+  const skips = [];   // 跳过明细：让用户知道每一行为什么没进来
+  const truncs = [];  // 超长被截断的明细
+  const pushSkip = (r, reason) => {
+    skipped++;
+    if (skips.length < 100) {
+      skips.push({ row: r._row || 0, name: String(r.name || r.sysName || r.assetNo || '').slice(0, 40), unit: String(r.unit || ''), reason });
+    }
+  };
+
   for (const r of records) {
     const rec = Object.assign({}, r);
+    const row = rec._row || 0;
     delete rec._row;
     if (defaultUnit && !rec.unit) rec.unit = defaultUnit;
     const myUnit = org.unitOfUser(me);
     if (myUnit && !rec.unit) rec.unit = myUnit.name;
     if (!rec.name) rec.name = rec.sysName || rec.assetNo || '未命名资产';
-    // 越权单位（含只读的下级单位）的记录一律跳过
-    if (!org.canWriteUnit(me, rec.unit)) { skipped++; continue; }
+    // 字段超长：先记下来，写入时截断保存（不能因为一条脏数据让整次导入失败）
+    const ol = overLongFields(rec);
+    if (ol.length) {
+      truncated++;
+      if (truncs.length < 100) {
+        truncs.push({
+          row, name: String(rec.name || '').slice(0, 40),
+          fields: ol.map((x) => `${x.label} ${x.len} 字 > 上限 ${x.max} 字`),
+        });
+      }
+    }
+
+    // 行内单位不可写（下级单位只读 / 非管辖单位）：
+    // 优先回落到「默认所属单位」——用户在确认页显式选了目标单位，就按他选的来，
+    // 而不是把整行丢掉；两者都不可写时才跳过，并记明原因。
+    if (rec.unit && !org.canWriteUnit(me, rec.unit)) {
+      if (defaultUnit && org.canWriteUnit(me, defaultUnit) && defaultUnit !== rec.unit) {
+        rec.unit = defaultUnit;
+        unitFallback++;
+      } else {
+        pushSkip(r, !myUnit && !org.isSysAdmin(me)
+          ? '当前账号未绑定所属单位，无法导入（请联系系统管理员在「用户管理」里给该账号指定单位）'
+          : (org.canReadUnit(me, rec.unit)
+            ? `所属单位「${rec.unit}」是下级单位（只读），不能导入`
+            : `所属单位「${rec.unit}」不在你的可写范围内`));
+        continue;
+      }
+    }
 
     const no = String(rec.assetNo || '').trim();
     const exist = no ? byNo.get(no) : null;
-    if (exist) {
-      if (mode === 'insert') { skipped++; continue; }
-      if (!org.canWrite(me, exist)) { skipped++; continue; }
-      const next = Object.assign({}, exist);
-      sanitizeAsset(rec, next);
-      next.updatedAt = now;
-      next.updatedBy = me.name;
-      await repo.assets.update(exist.id, next);
-      updated++;
-    } else {
-      const a = { id: await store.nextId('asset'), createdAt: now, updatedAt: now, createdBy: me.name, updatedBy: me.name };
-      sanitizeAsset(rec, a);
-      await repo.assets.create(a);
-      if (a.assetNo) byNo.set(String(a.assetNo), a);
-      created++;
+    // 单行写入失败不再让整次导入 500：记下原因后继续处理后面的行
+    try {
+      if (exist) {
+        if (mode === 'insert') { pushSkip(r, `资产编号 ${no} 已存在，当前模式为「仅新增」`); continue; }
+        if (!org.canWrite(me, exist)) { pushSkip(r, `已存在的同编号资产属于「${exist.unit}」，不在你的可写范围内`); continue; }
+        const next = Object.assign({}, exist);
+        sanitizeAsset(rec, next);
+        next.updatedAt = now;
+        next.updatedBy = me.name;
+        await repo.assets.update(exist.id, next);
+        updated++;
+      } else {
+        const a = { id: await store.nextId('asset'), createdAt: now, updatedAt: now, createdBy: me.name, updatedBy: me.name };
+        sanitizeAsset(rec, a);
+        await repo.assets.create(a);
+        if (a.assetNo) byNo.set(String(a.assetNo), a);
+        created++;
+      }
+    } catch (e) {
+      pushSkip(r, '写入数据库失败：' + serverErrMessage(e));
     }
   }
 
   importCache.delete(b.token);
-  await store.log(me, '导入数据', cache.fileName || 'Excel', `新增 ${created} 条，更新 ${updated} 条，跳过 ${skipped} 条`);
-  ok(res, { created, updated, skipped, total: await repo.assets.count() });
+  const notes = [];
+  if (unitFallback) notes.push(`${unitFallback} 行的所属单位不可写，已按「默认所属单位 ${defaultUnit}」导入`);
+  if (truncated) notes.push(`${truncated} 行有字段内容超出长度上限，已截断保存（详见下方「超长明细」）`);
+  if (skipped) {
+    // 同类原因合并计数，便于一眼看出主因
+    const byReason = new Map();
+    skips.forEach((s) => {
+      const k = String(s.reason).replace(/「[^」]*」/g, '「…」');
+      byReason.set(k, (byReason.get(k) || 0) + 1);
+    });
+    notes.push('跳过原因：' + [...byReason.entries()].map(([k, n]) => `${k}（${n} 条）`).join('；'));
+  }
+  await store.log(me, '导入数据', cache.fileName || 'Excel',
+    `新增 ${created} 条，更新 ${updated} 条，跳过 ${skipped} 条${notes.length ? '；' + notes.join('；') : ''}`);
+  ok(res, {
+    created, updated, skipped, unitFallback, truncated,
+    skips, truncs, notes,
+    total: await repo.assets.count(),
+  });
 });
 
 /* ---- 导出 ---- */
@@ -1104,7 +1438,7 @@ route('GET', /^\/api\/export$/, async (req, res) => {
     res.end(buf);
   } else {
     const buf = buildXlsx({
-      name: '房屋土地台账',
+      name: '房产土地台账',
       rows: data,
       colWidths: exportFields.map((f) => f.width || 120),
     });
@@ -1123,7 +1457,7 @@ route('GET', /^\/api\/export$/, async (req, res) => {
 
 /** 内置模板文件（由 tools/build-template.js 按源台账格式生成，随系统一起分发） */
 const TEMPLATE_FILE = path.join(__dirname, 'assets', 'import-template.xlsx');
-const TEMPLATE_NAME = '房屋土地导入模板.xlsx';
+const TEMPLATE_NAME = '房产土地导入模板.xlsx';
 
 /** 模板缺失时的兜底：按数据字典生成（表头 1-4 行合并 + 序号行 + 说明行） */
 function fallbackTemplate() {
@@ -1266,7 +1600,7 @@ const server = http.createServer(async (req, res) => {
       await r.handler(req, res, m);
     } catch (e) {
       console.error('[api]', req.method, pathname, e);
-      if (!res.headersSent) fail(res, 500, '服务器内部错误：' + e.message);
+      if (!res.headersSent) fail(res, 500, '服务器内部错误：' + serverErrMessage(e));
     }
     return;
   }
@@ -1276,22 +1610,13 @@ const server = http.createServer(async (req, res) => {
 function startServer() {
   server.listen(PORT, HOST, async () => {
   console.log('');
-  console.log('  房屋土地信息系统 已启动');
+  console.log('  房产土地信息管理系统 已启动');
   console.log(`  服务地址: http://${HOST}:${PORT}`);
   console.log(`  数据库: ${mysqldb.config().database} @ ${mysqldb.config().host}:${mysqldb.config().port}`);
   const mc = await mapcfg.get();
   const mp = (mapcfg.PROVIDERS.find((p) => p.key === mc.provider) || {}).name || mc.provider;
-  console.log(`  初始账号: admin / admin123（系统管理员；登录后请先修改密码）`);
-  console.log(`  地图服务: ${mp}${mc.keys[mc.provider] ? '（已配置密钥）' : '（未配置密钥，请在「系统设置 → 地图服务」填写）'}`);
-  try {
-    const [unitCount, assetCount, userCount] = await Promise.all([
-      repo.units.count(), repo.assets.count(), repo.users.count(),
-    ]);
-    if (!unitCount) console.log('  当前为空库：请先在「系统设置 → 单位管理」建立单位，再录入资产与用户。');
-    else console.log(`  当前数据：${unitCount} 个单位、${userCount} 个用户、${assetCount} 条资产`);
-  } catch (e) {
-    console.log('  （数据统计读取失败：' + (e && e.message) + '）');
-  }
+  console.log(`  默认账号: admin / admin123（系统管理员）  unitadmin / unitadmin123（单位管理员）`);
+  console.log(`  地图服务: ${mp}${mc.keys[mc.provider] ? '（已配置密钥）' : '（未配置密钥，内置预览环境可免密钥）'} —— 可在「系统设置」中切换`);
   console.log('');
 });
 }
