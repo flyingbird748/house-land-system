@@ -54,11 +54,44 @@ if not exist "node_modules\mysql2" (
   if errorlevel 1 ( echo [%APP%] npm install failed. & pause & exit /b 1 )
 )
 
-rem ---- MariaDB ----
-set "MYSQL_HOME=C:/Users/Rain_Drop/mariadb/10.11.19/mariadb-10.11.19-winx64"
-set "MYSQL_INI=C:/Users/Rain_Drop/mariadb/data/my.ini"
-netstat -ano | findstr ":3306" | findstr "LISTENING" >nul
+rem ---- MariaDB: prefer bundled, otherwise local install ----
+set "MYSQL_PORT=3306"
+set "MYSQL_HOME=%~dp0runtime\mariadb"
+set "USE_BUNDLE=0"
+if exist "%MYSQL_HOME%\bin\mariadbd.exe" ( set "USE_BUNDLE=1" )
+if "%USE_BUNDLE%"=="1" (
+  set "MYSQL_DATADIR=%MYSQL_HOME%\data"
+  set "MYSQL_INI=%MYSQL_HOME%\my.ini"
+) else (
+  set "MYSQL_HOME=C:/Users/Rain_Drop/mariadb/10.11.19/mariadb-10.11.19-winx64"
+  set "MYSQL_INI=C:/Users/Rain_Drop/mariadb/data/my.ini"
+)
+
+rem Reuse if 3306 is already listening.
+netstat -ano | findstr ":%MYSQL_PORT%" | findstr "LISTENING" >nul
 if not errorlevel 1 goto mysql_ready
+
+if "%USE_BUNDLE%"=="1" (
+  if not exist "!MYSQL_DATADIR!\mysql" (
+    if not exist "!MYSQL_DATADIR!" mkdir "!MYSQL_DATADIR!"
+    echo [%APP%] Initializing MariaDB data directory (first run, please wait)...
+    "!MYSQL_HOME!\bin\mariadb-install-db.exe" --datadir="!MYSQL_DATADIR!" > initdb-maria.log 2>&1
+    if errorlevel 1 ( echo [%APP%] MariaDB data init failed. See initdb-maria.log & pause & exit /b 1 )
+  )
+  if not exist "!MYSQL_INI!" (
+    (
+      echo [mysqld]
+      echo port=%MYSQL_PORT%
+      echo datadir=!MYSQL_DATADIR!
+      echo character-set-server=utf8mb4
+      echo collation-server=utf8mb4_unicode_ci
+      echo [client]
+      echo port=%MYSQL_PORT%
+      echo default-character-set=utf8mb4
+    ) > "!MYSQL_INI!"
+  )
+)
+
 if not exist "%MYSQL_HOME%\bin\mariadbd.exe" (
   echo [%APP%] MariaDB not found at %MYSQL_HOME%\bin\mariadbd.exe
   pause
@@ -76,7 +109,7 @@ if !TRY! gtr 90 (
   exit /b 1
 )
 ping -n 2 127.0.0.1 >nul
-netstat -ano | findstr ":3306" | findstr "LISTENING" >nul
+netstat -ano | findstr ":%MYSQL_PORT%" | findstr "LISTENING" >nul
 if errorlevel 1 goto wait_mysql
 echo [%APP%] MariaDB is ready.
 :mysql_ready
