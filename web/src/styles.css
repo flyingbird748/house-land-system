@@ -78,7 +78,20 @@ a { color: var(--brand); text-decoration: none; }
   display: flex; align-items: center; justify-content: space-between;
   padding: 2px 10px 6px; font-size: 10.5px; color: #64708d; letter-spacing: .5px;
 }
-.utree .ut-body { max-height: 38vh; overflow-y: auto; }
+/* 单位树显示区域固定：不论单位多少，区域高度恒定，超出则通过滚动条 / 鼠标滚轮查看其余单位 */
+.utree .ut-body {
+  max-height: 38vh;
+  overflow-y: auto;
+  overscroll-behavior: contain;      /* 滚轮滚到头不连带滚动整页 */
+  scrollbar-width: thin;             /* Firefox 细滚动条 */
+  scrollbar-color: rgba(255, 255, 255, .22) transparent;
+}
+.utree .ut-body::-webkit-scrollbar { width: 8px; }
+.utree .ut-body::-webkit-scrollbar-track { background: transparent; }
+.utree .ut-body::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, .20); border-radius: 4px;
+}
+.utree .ut-body::-webkit-scrollbar-thumb:hover { background: rgba(255, 255, 255, .34); }
 .utree .ut-node {
   display: flex; align-items: center; gap: 6px;
   padding: 6px 10px; border-radius: 6px; cursor: pointer;

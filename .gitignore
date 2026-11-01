@@ -26,3 +26,6 @@ Thumbs.db
 *.bak
 *.pre-mysql.js
 lib.pre-mysql/
+
+# ---------------- 打包 staging（含 node_modules / node.exe，体积大，不入库） ----------------
+packaging/win/stage/

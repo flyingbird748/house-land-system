@@ -143,6 +143,12 @@ function toDate(v) {
   return null;
 }
 
+/** 字段取值同义词：导入/保存时把常见异写归一为规范值（键 = 字段 key，仅精确匹配） */
+const VALUE_ALIASES = {
+  // 「是否有产权」在台账里常被填成「是 / 否」，统一收口为规范值
+  hasTitle: { '是': '有产权', '否': '无产权', '有': '有产权', '无': '无产权' },
+};
+
 /** 按字段类型归一化单元格值 */
 function coerce(key, value) {
   const f = FIELD_MAP.get(key);
@@ -156,6 +162,9 @@ function coerce(key, value) {
       if (value == null) return null;
       const s = String(value).trim();
       if (!s) return null;
+      // 字段取值同义词归一化（如「是否有产权」台账里常写成「是 / 否」）
+      const alias = (VALUE_ALIASES[f.key] || {})[s];
+      if (alias) return alias;
       if (f.options && f.options.length) {
         const hit = f.options.find((o) => o === s);
         if (hit) return hit;

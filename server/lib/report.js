@@ -127,12 +127,16 @@ const isLentOut = (a) => a.rentedOut === '出借' || a.useStatus === '出借';
 /** 闲置：状态为闲置，或长期/阶段性闲置标记为「是」 */
 const isIdle = (a) => a.useStatus === '闲置' || a.idleLong === '是' || a.idleStage === '是';
 
+/** 是否有产权：台账里「是 / 有」与「否 / 无」是同义异写，统一判定 */
+const isTitled = (v) => v === '有产权' || v === '是' || v === '有';
+const isUntitled = (v) => v === '无产权' || v === '否' || v === '无';
+
 /** 历史遗留：已拆除 / 待拆除 / 无产权且资料不全无法办证 */
 function isLegacy(a) {
   if (a.useStatus === '已拆除') return true;
   if (a.titleType === '已拆除' || a.titleType === '待拆除') return true;
   const txt = String(a.titleType || '') + String(a.remark || '');
-  return a.hasTitle === '无产权' && /不齐全|不具备|无法办理|无审批|手续不全/.test(txt);
+  return isUntitled(a.hasTitle) && /不齐全|不具备|无法办理|无审批|手续不全/.test(txt);
 }
 
 /** 房龄分段：含下限、不含上限，最后一段为 50 年以上 */
@@ -154,8 +158,8 @@ const STRUCTURES = [
 
 const TITLE_KINDS = [
   { key: '不动产权证', match: (a) => a.titleType === '不动产权证' },
-  { key: '其他权属证明', match: (a) => a.hasTitle === '有产权' && a.titleType !== '不动产权证' },
-  { key: '无权属证明', match: (a) => !(a.hasTitle === '有产权') },
+  { key: '其他权属证明', match: (a) => isTitled(a.hasTitle) && a.titleType !== '不动产权证' },
+  { key: '无权属证明', match: (a) => !isTitled(a.hasTitle) },
 ];
 
 /* ------------------------------ 单位名称拆分 ------------------------------ */

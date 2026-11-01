@@ -88,7 +88,20 @@ a { color: var(--brand); text-decoration: none; }
   display: flex; align-items: center; justify-content: space-between;
   padding: 2px 10px 6px; font-size: 10.5px; color: #64708d; letter-spacing: .5px;
 }
-.utree .ut-body { max-height: 38vh; overflow-y: auto; }
+/* 单位树显示区域固定：不论单位多少，区域高度恒定，超出则通过滚动条 / 鼠标滚轮查看其余单位 */
+.utree .ut-body {
+  max-height: 38vh;
+  overflow-y: auto;
+  overscroll-behavior: contain;      /* 滚轮滚到头不连带滚动整页 */
+  scrollbar-width: thin;             /* Firefox 细滚动条 */
+  scrollbar-color: rgba(255, 255, 255, .22) transparent;
+}
+.utree .ut-body::-webkit-scrollbar { width: 8px; }
+.utree .ut-body::-webkit-scrollbar-track { background: transparent; }
+.utree .ut-body::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, .20); border-radius: 4px;
+}
+.utree .ut-body::-webkit-scrollbar-thumb:hover { background: rgba(255, 255, 255, .34); }
 .utree .ut-node {
   display: flex; align-items: center; gap: 6px;
   padding: 6px 10px; border-radius: 6px; cursor: pointer;
@@ -806,6 +819,13 @@ function proxyReady() { return GEO_PROXY.indexOf('__WB_') < 0; }
 
 const DEFAULT_VIEW = { lat: 29.5889, lng: 106.5515, zoom: 12 }; // 重庆市江北区
 
+/** 规整 SDK 基址：去空白与末尾斜杠；为空回落默认 */
+function normUrl(v, dflt) {
+  const s = String(v == null ? '' : v).trim();
+  if (!s) return dflt || '';
+  return s.replace(/\/+$/, '');
+}
+
 /* ------------------------------ 坐标换算 ------------------------------ */
 /* 系统内统一按 GCJ-02（火星坐标）存储；天地图底图是 CGCS2000（≈ WGS84），
    需要互换才能保证点位落在正确的地面位置。 */
@@ -865,8 +885,9 @@ const TMapAdapter = {
   global: 'TMap',
   needKey: false, // 无 key 时可用运行环境代理
 
-  loadUrl(key) {
-    return 'https://map.qq.com/api/gljs?v=1.exp&libraries=service' + (key ? '&key=' + encodeURIComponent(key) : '');
+  loadUrl(key, sdkBase) {
+    const base = normUrl(sdkBase, 'https://map.qq.com/api/gljs');
+    return base + '?v=1.exp&libraries=service' + (key ? '&key=' + encodeURIComponent(key) : '');
   },
   beforeLoad(key) {
     if (!key && proxyReady()) window._TMapSecurityConfig = { serviceHost: GEO_PROXY };
@@ -1063,8 +1084,9 @@ const TiandituAdapter = {
   global: 'T',
   needKey: true,
 
-  loadUrl(key) {
-    return 'https://api.tianditu.gov.cn/api?v=4.0&tk=' + encodeURIComponent(key);
+  loadUrl(key, sdkBase) {
+    const base = normUrl(sdkBase, 'https://api.tianditu.gov.cn/api');
+    return base + '?v=4.0&tk=' + encodeURIComponent(key);
   },
   beforeLoad() { /* 天地图无需前置配置 */ },
   missingKeyMsg() {
@@ -1398,11 +1420,15 @@ const Geo = {
     const g = ad.global;
     if (this._sdkPromise && this._sdkProvider === ad.global && !force) return this._sdkPromise;
 
+    // 让 SDK 加载地址可配置（系统设置里可改 JS SDK 接口地址）
+    const sdkBase = (this.cfg && this.cfg.endpoints && this.cfg.endpoints[this.provider()])
+      ? this.cfg.endpoints[this.provider()].sdkBase : '';
+
     this._sdkProvider = ad.global;
     this._sdkPromise = new Promise((resolve, reject) => {
       ad.beforeLoad(key);
       const s = document.createElement('script');
-      s.src = ad.loadUrl(key);
+      s.src = ad.loadUrl(key, sdkBase);
       s.onload = () => (window[g] ? resolve(window[g]) : reject(new Error('地图 SDK 已加载但未初始化，请刷新重试')));
       s.onerror = () => reject(new Error('地图 SDK 加载失败，请检查网络或系统设置里的密钥是否正确'));
       document.head.appendChild(s);
@@ -2944,38 +2970,52 @@ Pages.assets = {
     wrap.appendChild(pager);
     load();
 
-    async function load() {
-      const tblWrap = $('.tbl-wrap', bodyWrap);
-      tblWrap.innerHTML = '<div class="empty">加载中…</div>';
-      // 全局单位（左侧单位树）与列表内「单位」筛选取交集
+    // 当前生效的「单位」筛选：全局单位树选择(Scope.unit)与列表内单位筛选取交集
+    function unitFilterInfo() {
       let unitFilter = ListState.unit;
+      let empty = false;
       if (Scope.unit) {
         // 全局单位按「含下级」口径，列表内单位筛选只要落在该子树内即保留
         const scope = new Set(Scope.subtreeNames(Scope.unit));
         unitFilter = ListState.unit.length ? ListState.unit.filter((u) => scope.has(u)) : [Scope.unit];
-        if (!unitFilter.length) {           // 交集为空：不请求，直接显示空表
-          ListState.total = 0;
-          ListState.rows = [];
-          renderTable(tblWrap);
-          renderPager(pager);
-          return;
-        }
+        if (!unitFilter.length) empty = true;   // 交集为空：无匹配记录
+      }
+      return { unitFilter, empty };
+    }
+
+    // 列表加载与「表头全选」共用的筛选参数（保证两者筛选项完全一致）
+    function filterParams() {
+      const { unitFilter } = unitFilterInfo();
+      return {
+        q: ListState.q,
+        category: ListState.category,
+        useStatus: ListState.useStatus,
+        hasTitle: ListState.hasTitle,
+        unit: unitFilter,
+        marked: ListState.marked,
+        areaMin: ListState.areaMin,
+        areaMax: ListState.areaMax,
+        sort: ListState.sort,
+        order: ListState.order,
+      };
+    }
+
+    async function load() {
+      const tblWrap = $('.tbl-wrap', bodyWrap);
+      tblWrap.innerHTML = '<div class="empty">加载中…</div>';
+      const { empty } = unitFilterInfo();
+      if (empty) {           // 交集为空：不请求，直接显示空表
+        ListState.total = 0;
+        ListState.rows = [];
+        renderTable(tblWrap);
+        renderPager(pager);
+        return;
       }
       try {
-        const r = await API.getQ('/api/assets', {
-          q: ListState.q,
-          category: ListState.category,
-          useStatus: ListState.useStatus,
-          hasTitle: ListState.hasTitle,
-          unit: unitFilter,
-          marked: ListState.marked,
-          areaMin: ListState.areaMin,
-          areaMax: ListState.areaMax,
-          sort: ListState.sort,
-          order: ListState.order,
+        const r = await API.getQ('/api/assets', Object.assign(filterParams(), {
           page: ListState.page,
           pageSize: ListState.pageSize,
-        });
+        }));
         ListState.total = r.total;
         ListState.rows = r.rows;
         renderTable(tblWrap);
@@ -3045,9 +3085,15 @@ Pages.assets = {
       });
       box.appendChild(tbl);
 
-      on($('#ck-all', box), 'change', (e) => {
+      on($('#ck-all', box), 'change', async (e) => {
         const on2 = e.target.checked;
-        ListState.rows.forEach((r) => { if (on2) ListState.selected.add(r.id); else ListState.selected.delete(r.id); });
+        // 选择「当前筛选条件下全部记录」（跨分页），而非仅当前页
+        try {
+          const r = await API.getQ('/api/assets/ids', filterParams());
+          (r.ids || []).forEach((id) => { if (on2) ListState.selected.add(id); else ListState.selected.delete(id); });
+        } catch (err) {
+          toast(err.message, 'err');
+        }
         renderTable(box);
         renderPager(pager);
       });
@@ -3225,7 +3271,8 @@ function buildToolbar(wrap) {
   on(rst, 'click', () => {
     Object.assign(ListState, { q: '', category: [], useStatus: [], hasTitle: [], unit: [], marked: '', areaMin: '', areaMax: '', page: 1, sort: 'rowNo', order: 'asc' });
     ListState.selected.clear();
-    Pages.assets.render(wrap.closest('.content') || wrap.parentNode);
+    // 用 reloadList：先清空内容容器再渲染，避免叠加出第二个台账版块
+    reloadList(wrap);
   });
   tb.appendChild(rst);
 
@@ -3625,10 +3672,10 @@ Pages.import = {
           </div>
           <div class="drop" id="drop">
             <div class="ic">⇪</div>
-            <div class="t">点击选择，或把 .xlsx 文件拖到这里</div>
+            <div class="t">点击选择，或把 .xlsx / .xls 文件拖到这里</div>
             <div class="s">严格兼容《房屋土地统计表》格式，自动识别表头行与字段，支持合并单元格、日期、公式结果值</div>
           </div>
-          <input type="file" id="file" accept=".xlsx,.xlsm" style="display:none">
+          <input type="file" id="file" accept=".xlsx,.xlsm,.xls" style="display:none">
           <div class="muted" style="margin-top:12px;font-size:12px;line-height:1.8">
             · 模板第 1-4 行为表头（合并单元格），第 5 行序号、第 6 行填表说明，<b>数据请从第 7 行开始</b>；<br>
             · 表头行可以不在第一行，系统会自动寻找字段最多的一行；<br>
@@ -3681,8 +3728,8 @@ Pages.import = {
     on(drop, 'drop', (e) => { const f = e.dataTransfer.files[0]; if (f) upload(f); });
 
     async function upload(file) {
-      if (!/\.xlsx$/i.test(file.name) && !/\.xlsm$/i.test(file.name)) {
-        toast('请上传 .xlsx 格式的 Excel 文件', 'err');
+      if (!/\.xlsx$/i.test(file.name) && !/\.xlsm$/i.test(file.name) && !/\.xls$/i.test(file.name)) {
+        toast('请上传 .xlsx 或 .xls 格式的 Excel 文件', 'err');
         return;
       }
       drop.innerHTML = '<div class="ic">◌</div><div class="t">正在解析 ' + esc(file.name) + ' …</div>';
@@ -3866,7 +3913,7 @@ Pages.import = {
       on($('#im-cancel', card), 'click', () => {
         ImportState.token = '';
         clear(box2); clear(box3);
-        drop.innerHTML = '<div class="ic">⇪</div><div class="t">点击选择，或把 .xlsx 文件拖到这里</div><div class="s">自动识别表头行与字段，支持合并单元格、日期、公式结果值</div>';
+        drop.innerHTML = '<div class="ic">⇪</div><div class="t">点击选择，或把 .xlsx / .xls 文件拖到这里</div><div class="s">自动识别表头行与字段，支持合并单元格、日期、公式结果值</div>';
       });
 
       on($('#im-go', card), 'click', async () => {
@@ -5918,6 +5965,7 @@ Pages.settings = {
         wrap.appendChild(statusCard());
         wrap.appendChild(pickerCard());
         wrap.appendChild(keyCard());
+        wrap.appendChild(endpointCard());
         wrap.appendChild(viewCard());
         (data.providers || []).forEach((p) => wrap.appendChild(guideCard(p)));
       }
@@ -6017,6 +6065,65 @@ Pages.settings = {
         } catch (e) {
           box.innerHTML = `<span style="color:var(--danger)">${esc(e.message)}</span>`;
         }
+      });
+      return card;
+    }
+
+    /** 地图服务接口地址（JS SDK 地址 + 服务端数据接口地址），仅系统管理员可改 */
+    function endpointCard() {
+      const card = h(`<div class="card">
+        <div class="card-h"><h3>地图服务接口地址</h3><div class="spacer"></div>
+          <button class="btn sm" id="st-ep-reset">全部恢复默认</button>
+        </div>
+        <div class="card-b">
+          <div class="set-note">
+            此处为各地图服务商的<b>接口地址</b>（JS SDK 加载地址 + 服务端数据接口地址）。
+            默认指向官方地址；当你的网络环境需要通过<b>自建网关 / 反向代理</b>访问地图服务时，可在此修改。
+            <b>留空保存即恢复默认。</b>
+          </div>
+          <div id="st-ep-list"></div>
+        </div>
+      </div>`);
+      const list = $('#st-ep-list', card);
+      (data.providers || []).forEach((p) => {
+        const d = (data.defaultEndpoints && data.defaultEndpoints[p.key]) || {};
+        const ce = (cur.endpoints && cur.endpoints[p.key]) || {};
+        const sdk = ce.sdkBase != null ? ce.sdkBase : (d.sdkBase || '');
+        const api = ce.apiBase != null ? ce.apiBase : (d.apiBase || '');
+        const block = h(`<div style="border:1px solid #e6e9ef;border-radius:10px;padding:12px;margin-top:12px">
+          <div style="font-weight:600;margin-bottom:8px">${esc(p.name)} <span class="muted" style="font-weight:400">（${esc(p.sdk || '')}）</span></div>
+          <div style="background:#f6f9ff;border:1px dashed #bcd0f5;border-radius:8px;padding:8px 10px;margin-bottom:10px;font-size:12px;line-height:1.7">
+            <div class="muted" style="margin-bottom:4px">官方默认接口地址（默认即官方地址，无需修改；仅内网需经自建网关 / 反向代理访问时才改下方输入框）：</div>
+            <div>JS SDK 地址：<span class="mono">${esc(d.sdkBase || '—')}</span></div>
+            <div>数据接口地址：<span class="mono">${esc(d.apiBase || '—')}</span></div>
+          </div>
+          <div class="field" style="margin-bottom:10px"><label>JS SDK 地址（自定义，留空 = 使用默认）</label>
+            <input class="inp mono" data-ep="${esc(p.key)}" data-kind="sdkBase" value="${esc(sdk)}" placeholder="${esc(d.sdkBase || '')}" spellcheck="false">
+            <div class="muted" style="font-size:11px;margin-top:4px">默认：${esc(d.sdkBase || '')}</div>
+          </div>
+          <div class="field"><label>数据接口地址（自定义，留空 = 使用默认）</label>
+            <input class="inp mono" data-ep="${esc(p.key)}" data-kind="apiBase" value="${esc(api)}" placeholder="${esc(d.apiBase || '')}" spellcheck="false">
+            <div class="muted" style="font-size:11px;margin-top:4px">默认：${esc(d.apiBase || '')}</div>
+          </div>
+        </div>`);
+        list.appendChild(block);
+      });
+      list.querySelectorAll('input[data-ep]').forEach((inp) => {
+        on(inp, 'input', function () {
+          const k = this.getAttribute('data-ep');
+          const kind = this.getAttribute('data-kind');
+          cur.endpoints = cur.endpoints || {};
+          cur.endpoints[k] = cur.endpoints[k] || {};
+          cur.endpoints[k][kind] = this.value.trim();
+          dirty = true;
+          if (self._sync) self._sync();
+        });
+      });
+      on($('#st-ep-reset', card), 'click', () => {
+        cur.endpoints = JSON.parse(JSON.stringify(data.defaultEndpoints || {}));
+        dirty = true;
+        render();
+        toast('已恢复默认接口地址（记得点「保存」）', 'ok');
       });
       return card;
     }
@@ -6338,7 +6445,7 @@ Pages.settings = {
         try {
           let savedMap = false;
           if (isAdmin && dirty) {
-            const r = await API.put('/api/settings/map', { provider: cur.provider, keys: cur.keys, center: cur.center });
+            const r = await API.put('/api/settings/map', { provider: cur.provider, keys: cur.keys, center: cur.center, endpoints: cur.endpoints || {} });
             cur = JSON.parse(JSON.stringify(r.map));
             data.map = r.map;
             dirty = false;

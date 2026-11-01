@@ -1,8 +1,12 @@
 -- =============================================================================
--- 房屋土地信息系统 · MySQL 数据库结构
--- 适用：MySQL 8.0+（字符集 utf8mb4）
+-- 房屋土地信息系统 · 数据库结构
+-- 适用：MySQL 8.0+ 或 MariaDB 10.6+（字符集 utf8mb4，排序规则 utf8mb4_unicode_ci）
 -- 用法：mysql -u<user> -p < tools/sql/schema.sql
---      或在系统设置里点「初始化数据库」（服务端调用 tools/sql/init-db.js 执行本文件）
+--      MariaDB 用 mariadb 客户端亦可：mariadb -u<user> -p < tools/sql/schema.sql
+--      或在系统设置里点「初始化数据库」（服务端调用 tools/init-db.js 执行本文件）
+--
+-- ⚠️ 排序规则不要用 utf8mb4_0900_ai_ci：那是 MySQL 8 专属，MariaDB 建表会直接报错。
+--    本文件统一用 utf8mb4_unicode_ci，两种数据库都支持。
 --
 -- 约定：
 --   1. 列名用 snake_case，服务端数据层自动做 camelCase <-> snake_case 映射，
@@ -13,11 +17,11 @@
 --      用 ENUM 会导致整行写入失败，校验放在应用层。
 -- =============================================================================
 
-CREATE DATABASE IF NOT EXISTS `estate_admin`
+CREATE DATABASE IF NOT EXISTS `house_land`
   DEFAULT CHARACTER SET utf8mb4
-  DEFAULT COLLATE utf8mb4_0900_ai_ci;
+  DEFAULT COLLATE utf8mb4_unicode_ci;
 
-USE `estate_admin`;
+USE `house_land`;
 
 -- ---------------------------------------------------------------------------
 -- 单位（多级树）
@@ -34,7 +38,7 @@ CREATE TABLE IF NOT EXISTS `units` (
   UNIQUE KEY `uk_units_name` (`name`),
   KEY `idx_units_parent` (`parent`),
   KEY `idx_units_sort` (`sort`)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci COMMENT='单位（多级树）';
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='单位（多级树）';
 
 -- ---------------------------------------------------------------------------
 -- 用户
@@ -55,7 +59,7 @@ CREATE TABLE IF NOT EXISTS `users` (
   UNIQUE KEY `uk_users_username` (`username`),
   KEY `idx_users_unit_id` (`unit_id`),
   KEY `idx_users_role` (`role`)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci COMMENT='用户与权限';
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='用户与权限';
 
 -- ---------------------------------------------------------------------------
 -- 资产台账（37 个业务字段，与 web 端 schema.js 一一对应）
@@ -140,7 +144,7 @@ CREATE TABLE IF NOT EXISTS `assets` (
   KEY `idx_assets_area` (`area`),
   KEY `idx_assets_updated_at` (`updated_at`),
   KEY `idx_assets_geo` (`lng`, `lat`)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci COMMENT='资产台账';
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='资产台账';
 
 -- ---------------------------------------------------------------------------
 -- 图片元信息（二进制文件仍在 data/images/<资产ID>/ 下，库里只存元信息）
@@ -159,7 +163,7 @@ CREATE TABLE IF NOT EXISTS `images` (
   `uploaded_by` VARCHAR(100) NOT NULL DEFAULT '',
   PRIMARY KEY (`id`),
   KEY `idx_images_asset_id` (`asset_id`)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci COMMENT='房产图片元信息';
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='房产图片元信息';
 
 -- ---------------------------------------------------------------------------
 -- 操作日志（只保留最近 5000 条，由应用层裁剪）
@@ -175,7 +179,7 @@ CREATE TABLE IF NOT EXISTS `logs` (
   `detail`   VARCHAR(1000) NOT NULL DEFAULT '',
   PRIMARY KEY (`id`),
   KEY `idx_logs_ts` (`ts`)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci COMMENT='操作日志';
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='操作日志';
 
 -- ---------------------------------------------------------------------------
 -- 系统设置（KV，值为 JSON 文本）
@@ -188,7 +192,7 @@ CREATE TABLE IF NOT EXISTS `settings` (
   `v`          LONGTEXT    NULL COMMENT 'JSON 文本',
   `updated_at` DATETIME    NULL,
   PRIMARY KEY (`k`)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci COMMENT='系统设置（KV）';
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='系统设置（KV）';
 
 -- ---------------------------------------------------------------------------
 -- 序列：生成 asset_xxx / user_xxx 这类业务主键的递增号段
@@ -198,7 +202,7 @@ CREATE TABLE IF NOT EXISTS `seq` (
   `kind` VARCHAR(20) NOT NULL,
   `val`  BIGINT UNSIGNED NOT NULL DEFAULT 0,
   PRIMARY KEY (`kind`)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci COMMENT='业务主键序列';
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='业务主键序列';
 
 INSERT IGNORE INTO `seq` (`kind`, `val`) VALUES
   ('asset', 0), ('user', 0), ('log', 0), ('unit', 0), ('image', 0);
@@ -210,6 +214,6 @@ CREATE TABLE IF NOT EXISTS `schema_meta` (
   `k` VARCHAR(40)  NOT NULL,
   `v` VARCHAR(100) NOT NULL DEFAULT '',
   PRIMARY KEY (`k`)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 INSERT IGNORE INTO `schema_meta` (`k`, `v`) VALUES ('schema_version', '1');

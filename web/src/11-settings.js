@@ -57,6 +57,7 @@ Pages.settings = {
         wrap.appendChild(statusCard());
         wrap.appendChild(pickerCard());
         wrap.appendChild(keyCard());
+        wrap.appendChild(endpointCard());
         wrap.appendChild(viewCard());
         (data.providers || []).forEach((p) => wrap.appendChild(guideCard(p)));
       }
@@ -156,6 +157,65 @@ Pages.settings = {
         } catch (e) {
           box.innerHTML = `<span style="color:var(--danger)">${esc(e.message)}</span>`;
         }
+      });
+      return card;
+    }
+
+    /** 地图服务接口地址（JS SDK 地址 + 服务端数据接口地址），仅系统管理员可改 */
+    function endpointCard() {
+      const card = h(`<div class="card">
+        <div class="card-h"><h3>地图服务接口地址</h3><div class="spacer"></div>
+          <button class="btn sm" id="st-ep-reset">全部恢复默认</button>
+        </div>
+        <div class="card-b">
+          <div class="set-note">
+            此处为各地图服务商的<b>接口地址</b>（JS SDK 加载地址 + 服务端数据接口地址）。
+            默认指向官方地址；当你的网络环境需要通过<b>自建网关 / 反向代理</b>访问地图服务时，可在此修改。
+            <b>留空保存即恢复默认。</b>
+          </div>
+          <div id="st-ep-list"></div>
+        </div>
+      </div>`);
+      const list = $('#st-ep-list', card);
+      (data.providers || []).forEach((p) => {
+        const d = (data.defaultEndpoints && data.defaultEndpoints[p.key]) || {};
+        const ce = (cur.endpoints && cur.endpoints[p.key]) || {};
+        const sdk = ce.sdkBase != null ? ce.sdkBase : (d.sdkBase || '');
+        const api = ce.apiBase != null ? ce.apiBase : (d.apiBase || '');
+        const block = h(`<div style="border:1px solid #e6e9ef;border-radius:10px;padding:12px;margin-top:12px">
+          <div style="font-weight:600;margin-bottom:8px">${esc(p.name)} <span class="muted" style="font-weight:400">（${esc(p.sdk || '')}）</span></div>
+          <div style="background:#f6f9ff;border:1px dashed #bcd0f5;border-radius:8px;padding:8px 10px;margin-bottom:10px;font-size:12px;line-height:1.7">
+            <div class="muted" style="margin-bottom:4px">官方默认接口地址（默认即官方地址，无需修改；仅内网需经自建网关 / 反向代理访问时才改下方输入框）：</div>
+            <div>JS SDK 地址：<span class="mono">${esc(d.sdkBase || '—')}</span></div>
+            <div>数据接口地址：<span class="mono">${esc(d.apiBase || '—')}</span></div>
+          </div>
+          <div class="field" style="margin-bottom:10px"><label>JS SDK 地址（自定义，留空 = 使用默认）</label>
+            <input class="inp mono" data-ep="${esc(p.key)}" data-kind="sdkBase" value="${esc(sdk)}" placeholder="${esc(d.sdkBase || '')}" spellcheck="false">
+            <div class="muted" style="font-size:11px;margin-top:4px">默认：${esc(d.sdkBase || '')}</div>
+          </div>
+          <div class="field"><label>数据接口地址（自定义，留空 = 使用默认）</label>
+            <input class="inp mono" data-ep="${esc(p.key)}" data-kind="apiBase" value="${esc(api)}" placeholder="${esc(d.apiBase || '')}" spellcheck="false">
+            <div class="muted" style="font-size:11px;margin-top:4px">默认：${esc(d.apiBase || '')}</div>
+          </div>
+        </div>`);
+        list.appendChild(block);
+      });
+      list.querySelectorAll('input[data-ep]').forEach((inp) => {
+        on(inp, 'input', function () {
+          const k = this.getAttribute('data-ep');
+          const kind = this.getAttribute('data-kind');
+          cur.endpoints = cur.endpoints || {};
+          cur.endpoints[k] = cur.endpoints[k] || {};
+          cur.endpoints[k][kind] = this.value.trim();
+          dirty = true;
+          if (self._sync) self._sync();
+        });
+      });
+      on($('#st-ep-reset', card), 'click', () => {
+        cur.endpoints = JSON.parse(JSON.stringify(data.defaultEndpoints || {}));
+        dirty = true;
+        render();
+        toast('已恢复默认接口地址（记得点「保存」）', 'ok');
       });
       return card;
     }
@@ -477,7 +537,7 @@ Pages.settings = {
         try {
           let savedMap = false;
           if (isAdmin && dirty) {
-            const r = await API.put('/api/settings/map', { provider: cur.provider, keys: cur.keys, center: cur.center });
+            const r = await API.put('/api/settings/map', { provider: cur.provider, keys: cur.keys, center: cur.center, endpoints: cur.endpoints || {} });
             cur = JSON.parse(JSON.stringify(r.map));
             data.map = r.map;
             dirty = false;

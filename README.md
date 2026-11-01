@@ -16,14 +16,14 @@
 | 依赖 | 版本 | 说明 |
 | --- | --- | --- |
 | Node.js | 18 及以上 | 仅用内置模块，无需编译 |
-| MySQL | 8.0 及以上 | 数据存储；也可连到局域网内的数据库服务器 |
+| MariaDB | 10.6 及以上（MySQL 8.0+ 亦可） | 数据存储；也可连到局域网内的数据库服务器 |
 | npm 包 | mysql2 | **唯一的第三方依赖**，执行 `npm install` 安装 |
 
 ### 部署到统信 UOS / 国产系统
 
 在统信 UOS（飞腾 / 鲲鹏 / 兆芯，arm64 或 x86_64）上部署运行，见
-**[docs/统信UOS部署指南.md](docs/统信UOS部署指南.md)**：Node 安装、MySQL 8 安装
-（注意不能是 MariaDB）、从 Windows 搬迁数据、systemd 开机自启、防火墙与常见问题。
+**[docs/统信UOS部署指南.md](docs/统信UOS部署指南.md)**：Node 安装、MariaDB 安装
+、从 Windows 搬迁数据、systemd 开机自启、防火墙与常见问题。
 一键启动用 **`启动系统.sh`**（与 Windows 的 `启动系统.bat` 等价）。
 
 ### 电脑上使用（首次）
@@ -49,11 +49,11 @@ node server/server.js
 
 1. 找可用的 Node（`PATH` 里的 `node`，找不到退回内置的 22.22.2）；
 2. 缺 `data/dbconfig.json` 就生成一份默认配置，缺 `mysql2` 就自动 `npm install`；
-3. **看 MySQL 有没有运行，没运行就自动拉起并等它就绪**（路径在脚本开头 `MYSQL_HOME` / `MYSQL_INI`，
+3. **看 MariaDB 有没有运行，没运行就自动拉起并等它就绪**（路径在脚本开头 `MYSQL_HOME` / `MYSQL_INI`，
    不是默认位置改这两行即可）；
 4. 缺前端产物就自动构建；最后启动服务。
 
-> MySQL 必须在这个环节就位，否则服务启动时会报「数据库不可用」。
+> 数据库服务必须在这个环节就位，否则服务启动时会报「数据库不可用」。
 > 服务启动本身也会先连数据库，连不上会直接给出排查提示（不会带着一堆驱动报错退出）。
 
 ### 手机上使用
@@ -70,7 +70,7 @@ node server/server.js
 > 互不覆盖（两者端口也不同：本系统 8787）。
 
 > **手机端怎么连数据库**：APK 内部同样跑着一个 Node 服务，它连的是
-> `data/dbconfig.json` 里配置的 MySQL —— 手机上不会也不适合跑数据库服务。
+> `data/dbconfig.json` 里配置的 MariaDB —— 手机上不会也不适合跑数据库服务。
 > 因此手机需要和数据库服务器在同一个内网（单位 WiFi / VPN）里，
 > 并把配置里的 `host` 填成数据库服务器的内网 IP（不能用 `127.0.0.1`，那是指手机自己）。
 > 打包前改好 `data/dbconfig.json` 再执行 `npm run build:android`，配置会一起打进 APK。
@@ -115,17 +115,17 @@ node server/server.js
 
 | 内容 | 存放位置 |
 | --- | --- |
-| 单位 / 用户 / 资产 / 日志 / 图片元信息 / 系统设置 | MySQL 数据库（`data/dbconfig.json` 里指定的库，默认 `house_land`） |
+| 单位 / 用户 / 资产 / 日志 / 图片元信息 / 系统设置 | MariaDB 数据库（`data/dbconfig.json` 里指定的库，默认 `house_land`） |
 | 上传的图片文件 | 磁盘目录 `data/images/<资产ID>/`（库里只存元信息） |
 | 数据库连接配置 | `data/dbconfig.json`（不入库，含密码，注意保管） |
 
-**备份**：用 `mysqldump` 导出数据库，同时复制 `data/images/` 目录：
+**备份**：用 `mariadb-dump`（或 `mysqldump`）导出数据库，同时复制 `data/images/` 目录：
 
 ```bash
-mysqldump -uroot -p house_land > backup-$(date +%F).sql
+mariadb-dump -uroot -p house_land > backup-$(date +%F).sql
 ```
 
-恢复：`mysql -uroot -p house_land < backup-2026-10-15.sql`，图片目录覆盖回原位置即可。
+恢复：`mariadb -uroot -p house_land < backup-2026-10-15.sql`，图片目录覆盖回原位置即可。
 
 ### 系统内置的备份与恢复（推荐）
 
@@ -144,7 +144,7 @@ mysqldump -uroot -p house_land > backup-$(date +%F).sql
 
 ### 从旧版（JSON 存储）升级
 
-旧版本的数据在 `data/db.json` 里，改版后用下面的命令迁到 MySQL：
+旧版本的数据在 `data/db.json` 里，改版后用下面的命令迁到 MariaDB：
 
 ```bash
 npm run db:init                 # 先建库建表
@@ -167,7 +167,7 @@ house-land-system/
   tools/             构建与测试脚本
     sql/schema.sql     数据库表结构（建库建表用）
     init-db.js         建库建表（npm run db:init）
-    migrate-to-mysql.js  旧版 db.json 迁移到 MySQL（npm run db:migrate）
+    migrate-to-mysql.js  旧版 db.json 迁移到 MariaDB（npm run db:migrate）
   android/           Android 壳工程（打包 APK 用）
   data/             数据库连接配置 dbconfig.json、图片目录 images/ ——**不入库**
   docs/             文档（Android 打包说明、报告占位符替代规则）
@@ -184,7 +184,7 @@ house-land-system/
 ```bash
 npm install                  # 安装数据库驱动（mysql2）
 npm run db:init              # 建库建表
-npm run db:migrate           # 把旧版 data/db.json 迁到 MySQL
+npm run db:migrate           # 把旧版 data/db.json 迁到 MariaDB
 node tools/fix-datetime.js   # 修正历史 DATETIME 的时区偏移（见下方说明，只需一次）
 node tools/build.js          # 前端源码 -> 单文件 web/index.html
 node tools/build-apk.js      # 一键构建 Android APK（需 JDK17 + Android SDK，见 docs）

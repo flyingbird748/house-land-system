@@ -407,4 +407,84 @@ function parseXlsx(buffer) {
   return { sheetNames, sheets, meta };
 }
 
-module.exports = { parseXlsx, colToIndex, serialToISODate };
+/* ------------------------------ .xls (BIFF8 / OLE2) ------------------------------ */
+// 老式 Excel 97-2003 为二进制 OLE2 复合文档，与 .xlsx 的 ZIP/XML 完全不同。
+// 这里仅在解析 .xls 时按需加载 SheetJS(xlsx)，不影响 .xlsx 的零依赖路径。
+// 日期单元格按 Excel 序列号输出，由 schema.coerce -> toDate 统一归一为 YYYY-MM-DD，
+// 与 .xlsx 解析器的处理逻辑保持一致。
+
+function isXlsBuffer(buf) {
+  // OLE2 Compound File 魔术字: D0 CF 11 E0 A1 B1 1A E1
+  return buf.length > 8 &&
+    buf[0] === 0xD0 && buf[1] === 0xCF && buf[2] === 0x11 && buf[3] === 0xE0 &&
+    buf[4] === 0xA1 && buf[5] === 0xB1 && buf[6] === 0x1A && buf[7] === 0xE1;
+}
+
+function isXlsxBuffer(buf) {
+  // ZIP 魔术字: 50 4B 03 04 (PK..) 或空归档 50 4B 05 06
+  return buf.length > 4 &&
+    ((buf[0] === 0x50 && buf[1] === 0x4B && buf[2] === 0x03 && buf[3] === 0x04) ||
+     (buf[0] === 0x50 && buf[1] === 0x4B && buf[2] === 0x05 && buf[3] === 0x06));
+}
+
+/** 统一为定宽二维数组（缺列补 null），与 parseXlsx 输出结构一致 */
+function normalizeSheetRows(rows) {
+  let max = 0;
+  for (const r of rows) if (r && r.length > max) max = r.length;
+  return rows.map((r) => {
+    const arr = r ? r.slice() : [];
+    while (arr.length < max) arr.push(null);
+    return arr;
+  });
+}
+
+function parseXls(buffer) {
+  const buf = Buffer.isBuffer(buffer) ? buffer : Buffer.from(buffer);
+  if (!isXlsBuffer(buf)) throw new Error('不是有效的 .xls 文件（OLE2 签名不匹配）');
+  let XLSX;
+  try { XLSX = require('xlsx'); }
+  catch (e) { throw new Error('解析 .xls 所需依赖未安装，请执行 npm install xlsx'); }
+
+  const wb = XLSX.read(buf, { type: 'buffer', cellDates: false, raw: true, cellNF: false });
+  const sheetNames = wb.SheetNames || [];
+  const sheets = {};
+  const meta = {};
+  for (const name of sheetNames) {
+    const ws = wb.Sheets[name];
+    if (!ws) continue;
+    const json = XLSX.utils.sheet_to_json(ws, { header: 1, blankrows: true, defval: null, raw: true });
+    // 合并单元格填充（提升合并表头的识别率）：把左上角的值写入其余格子
+    const merges = ws['!merges'] || [];
+    for (const m of merges) {
+      const tl = json[m.s.r] ? json[m.s.r][m.s.c] : null;
+      for (let r = m.s.r; r <= m.e.r; r++) {
+        for (let c = m.s.c; c <= m.e.c; c++) {
+          if (r === m.s.r && c === m.s.c) continue;
+          if (!json[r]) json[r] = [];
+          if (json[r][c] == null) json[r][c] = tl == null ? null : tl;
+        }
+      }
+    }
+    sheets[name] = normalizeSheetRows(json);
+    meta[name] = { merges: merges.map((x) => ({ c1: x.s.c, r1: x.s.r, c2: x.e.c, r2: x.e.r })) };
+  }
+  return { sheetNames, sheets, meta };
+}
+
+/**
+ * 按文件签名自动分流：.xlsx/.xlsm 走零依赖自研解析器，.xls 走 SheetJS。
+ * 返回结构统一为 { sheetNames, sheets: { name: rows[][] }, meta }。
+ */
+function parseExcel(buffer) {
+  const buf = Buffer.isBuffer(buffer) ? buffer : Buffer.from(buffer);
+  if (isXlsxBuffer(buf)) return parseXlsx(buf);
+  if (isXlsBuffer(buf)) return parseXls(buf);
+  // 兜底：两种都试，先 xlsx 后 xls
+  try { return parseXlsx(buf); }
+  catch (e1) {
+    try { return parseXls(buf); }
+    catch (e2) { throw new Error('无法识别的 Excel 文件格式（期望 .xlsx 或 .xls）'); }
+  }
+}
+
+module.exports = { parseXlsx, parseXls, parseExcel, isXlsBuffer, isXlsxBuffer, colToIndex, serialToISODate };

@@ -48,7 +48,7 @@ async function main() {
   console.log('MySQL 版本：' + (ver[0] && ver[0].v));
 
   await conn.query(
-    `CREATE DATABASE IF NOT EXISTS \`${cfg.database}\` DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci`
+    `CREATE DATABASE IF NOT EXISTS \`${cfg.database}\` DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci`
   );
   console.log(`数据库 \`${cfg.database}\` 就绪`);
   await conn.query(`USE \`${cfg.database}\``);

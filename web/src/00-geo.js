@@ -17,6 +17,13 @@ function proxyReady() { return GEO_PROXY.indexOf('__WB_') < 0; }
 
 const DEFAULT_VIEW = { lat: 29.5889, lng: 106.5515, zoom: 12 }; // 重庆市江北区
 
+/** 规整 SDK 基址：去空白与末尾斜杠；为空回落默认 */
+function normUrl(v, dflt) {
+  const s = String(v == null ? '' : v).trim();
+  if (!s) return dflt || '';
+  return s.replace(/\/+$/, '');
+}
+
 /* ------------------------------ 坐标换算 ------------------------------ */
 /* 系统内统一按 GCJ-02（火星坐标）存储；天地图底图是 CGCS2000（≈ WGS84），
    需要互换才能保证点位落在正确的地面位置。 */
@@ -76,8 +83,9 @@ const TMapAdapter = {
   global: 'TMap',
   needKey: false, // 无 key 时可用运行环境代理
 
-  loadUrl(key) {
-    return 'https://map.qq.com/api/gljs?v=1.exp&libraries=service' + (key ? '&key=' + encodeURIComponent(key) : '');
+  loadUrl(key, sdkBase) {
+    const base = normUrl(sdkBase, 'https://map.qq.com/api/gljs');
+    return base + '?v=1.exp&libraries=service' + (key ? '&key=' + encodeURIComponent(key) : '');
   },
   beforeLoad(key) {
     if (!key && proxyReady()) window._TMapSecurityConfig = { serviceHost: GEO_PROXY };
@@ -274,8 +282,9 @@ const TiandituAdapter = {
   global: 'T',
   needKey: true,
 
-  loadUrl(key) {
-    return 'https://api.tianditu.gov.cn/api?v=4.0&tk=' + encodeURIComponent(key);
+  loadUrl(key, sdkBase) {
+    const base = normUrl(sdkBase, 'https://api.tianditu.gov.cn/api');
+    return base + '?v=4.0&tk=' + encodeURIComponent(key);
   },
   beforeLoad() { /* 天地图无需前置配置 */ },
   missingKeyMsg() {
@@ -609,11 +618,15 @@ const Geo = {
     const g = ad.global;
     if (this._sdkPromise && this._sdkProvider === ad.global && !force) return this._sdkPromise;
 
+    // 让 SDK 加载地址可配置（系统设置里可改 JS SDK 接口地址）
+    const sdkBase = (this.cfg && this.cfg.endpoints && this.cfg.endpoints[this.provider()])
+      ? this.cfg.endpoints[this.provider()].sdkBase : '';
+
     this._sdkProvider = ad.global;
     this._sdkPromise = new Promise((resolve, reject) => {
       ad.beforeLoad(key);
       const s = document.createElement('script');
-      s.src = ad.loadUrl(key);
+      s.src = ad.loadUrl(key, sdkBase);
       s.onload = () => (window[g] ? resolve(window[g]) : reject(new Error('地图 SDK 已加载但未初始化，请刷新重试')));
       s.onerror = () => reject(new Error('地图 SDK 加载失败，请检查网络或系统设置里的密钥是否正确'));
       document.head.appendChild(s);

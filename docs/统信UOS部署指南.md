@@ -1,7 +1,7 @@
 # 统信 UOS 部署指南 —— 房屋土地信息系统
 
 本文讲清一件事：**把整套系统从 Windows 搬到统信 UOS（桌面版/服务器版均可）上运行**。
-系统本身是纯 Node 后端 + MySQL 存储，没有任何 Windows 专属逻辑，迁移工作主要是
+系统本身是纯 Node 后端 + MariaDB / MySQL 存储，没有任何 Windows 专属逻辑，迁移工作主要是
 「装环境 → 拷代码 → 搬数据」三步。
 
 > 本文同时适用于同源代码的两个项目，只有端口和库名不同：
@@ -21,7 +21,7 @@
 | --- | --- | --- |
 | 1 | 确认 UOS 架构与版本（决定下载哪个安装包） | 几分钟 |
 | 2 | 安装 Node.js 18+ | 几分钟 |
-| 3 | 安装 MySQL 8（**注意：不能是 MariaDB**，原因见下文） | 十几分钟 |
+| 3 | 安装 MariaDB（MySQL 8 亦可，两种都支持） | 十几分钟 |
 | 4 | 拷贝项目代码到 UOS，`npm install`、建库建表 | 几分钟 |
 | 5 | 从旧 Windows 机器导出数据（mysqldump + 图片目录）并导入 | 看数据量 |
 | 6 | 启动、验证、配开机自启（systemd） | 几分钟 |
@@ -107,55 +107,57 @@ npm config set registry https://registry.npmmirror.com
 
 ---
 
-## 四、第三步：安装 MySQL 8（重点）
+## 四、第三步：安装数据库（重点）
 
-### ⚠️ 必须是 MySQL 8，不能是 MariaDB
+### 版本要求：MariaDB 10.6+ 或 MySQL 8.0+（两者都支持）
 
-本项目的表结构用了两个 **MySQL 8 专属**特性：
+本系统**同时适配 MariaDB 与 MySQL 8**，UOS 的 apt 源里默认就是 MariaDB，直接装即可，
+不必再折腾 MySQL 8。
 
-1. 排序规则 `utf8mb4_0900_ai_ci`（MariaDB 没有这个排序规则，建表直接报错）；
-2. `assets.polygon` 是 `JSON` 列（MariaDB 会当普通文本返回，地图轮廓画不出来）。
+唯一要注意的是排序规则：**不要用 `utf8mb4_unicode_ci`**——那是 MySQL 8 专属，
+MariaDB 建表会直接报错。本项目的建表脚本已统一使用 `utf8mb4_unicode_ci`（两种数据库都支持）。
 
-所以安装后第一件事是核对版本：
+装完先核对版本：
 
 ```bash
-mysql --version
-# 正确：mysql  Ver 8.0.x for Linux on aarch64 (...)
-# 错误：mysql  Ver 15.1 Distrib 10.x-MariaDB    ← 这是 MariaDB，继续看方式 B
+mariadb --version    # MariaDB 10.6+ ✓（推荐）
+mysql --version      # 看到 8.0.x 也可以，系统同样支持
 ```
 
-### 方式 A：apt 安装
+### 方式 A：apt 安装（推荐，UOS 源自带 MariaDB）
 
 ```bash
 sudo apt update
-sudo apt install -y mysql-server
-sudo systemctl enable --now mysql        # 开机自启并立即启动
-sudo systemctl status mysql              # 看到 active (running) 即可
+sudo apt install -y mariadb-server
+sudo systemctl enable --now mariadb       # 开机自启并立即启动
+sudo systemctl status mariadb             # 看到 active (running) 即可
 ```
 
-### 方式 B：MySQL 官方二进制包（apt 源里没有 MySQL 8、或装出来是 MariaDB 时）
+> 如果 apt 源里 `mariadb-server` 装出来的是 MySQL 8，也没关系，继续往下走即可。
+
+### 方式 B：MariaDB 官方二进制包（内网离线机器）
 
 ```bash
 cd /tmp
-# uname -m 是 aarch64 用下面这条；x86_64 把 aarch64 换成 x86_64
-wget https://cdn.mysql.com/Downloads/MySQL-8.0/mysql-8.0.40-linux-glibc2.28-aarch64.tar.xz
-sudo tar -xJf mysql-8.0.40-linux-glibc2.28-aarch64.tar.xz -C /usr/local
-sudo mv /usr/local/mysql-8.0.40-linux-glibc2.28-aarch64 /usr/local/mysql
+# 从有网的机器下载后 U 盘拷贝；uname -m 看架构，下面以 x86_64 为例
+wget https://mirrors.tuna.tsinghua.edu.cn/mariadb/mariadb-10.11.19/bintar-linux-systemd-x86_64/mariadb-10.11.19-linux-systemd-x86_64.tar.gz
+sudo tar -xzf mariadb-10.11.19-linux-systemd-x86_64.tar.gz -C /usr/local
+sudo ln -sfn /usr/local/mariadb-10.11.19-linux-systemd-x86_64 /usr/local/mariadb
 
 # 建运行用户与数据目录
 sudo groupadd mysql 2>/dev/null; sudo useradd -g mysql -s /sbin/nologin mysql 2>/dev/null
-sudo mkdir -p /usr/local/mysql/data /var/log/mysql && sudo chown -R mysql:mysql /usr/local/mysql /var/log/mysql
+sudo mkdir -p /usr/local/mariadb/data /var/log/mysql && sudo chown -R mysql:mysql /usr/local/mariadb /var/log/mysql
 
-# 配置文件
+# 配置文件（注意：排序规则用 utf8mb4_unicode_ci，不要用 0900_ai_ci）
 sudo tee /etc/my.cnf >/dev/null <<'EOF'
 [mysqld]
-basedir=/usr/local/mysql
-datadir=/usr/local/mysql/data
+basedir=/usr/local/mariadb
+datadir=/usr/local/mariadb/data
 socket=/tmp/mysql.sock
 port=3306
 bind-address=0.0.0.0
 character-set-server=utf8mb4
-collation-server=utf8mb4_0900_ai_ci
+collation-server=utf8mb4_unicode_ci
 default-time-zone=+08:00
 max_connections=200
 innodb_buffer_pool_size=512M
@@ -164,41 +166,54 @@ innodb_buffer_pool_size=512M
 default-character-set=utf8mb4
 EOF
 
-# 初始化数据目录（会生成 root 临时密码，注意看输出）
-sudo /usr/local/mysql/bin/mysqld --defaults-file=/etc/my.cnf --initialize --user=mysql
-sudo /usr/local/mysql/bin/mysqld --defaults-file=/etc/my.cnf --user=mysql &
+# 初始化数据目录（MariaDB 用 mariadb-install-db，不是 mysqld --initialize）
+sudo /usr/local/mariadb/scripts/mariadb-install-db --defaults-file=/etc/my.cnf --user=mysql
+sudo /usr/local/mariadb/bin/mariadbd --defaults-file=/etc/my.cnf --user=mysql &
 ```
 
-> 二进制方式适合**内网离线**机器：把 tar.xz 用 U 盘拷过去即可。
-> 首次 root 登录用初始化输出的临时密码，登录后立即改密：
-> `ALTER USER 'root'@'localhost' IDENTIFIED BY '新密码';`
+> 二进制方式适合**内网离线**机器：把 tar.gz 用 U 盘拷过去即可。
 
 ### 方式 C：Docker（机器上已有 Docker 时最省事）
 
 ```bash
-sudo docker run -d --name mysqldb --restart=always -p 3306:3306 \
-  -e MYSQL_ROOT_PASSWORD=yourpass \
-  -v /data/mysql/data:/var/lib/mysql \
-  mysql:8.0 --character-set-server=utf8mb4 --collation-server=utf8mb4_0900_ai_ci
+sudo docker run -d --name mariadb --restart=always -p 3306:3306 \
+  -e MARIADB_ROOT_PASSWORD=yourpass \
+  -v /data/mariadb/data:/var/lib/mysql \
+  mariadb:10.11 --character-set-server=utf8mb4 --collation-server=utf8mb4_unicode_ci
 ```
 
 ### 建库与专用账号（三种方式装完都要做）
 
-Debian 系（UOS）apt 装的 MySQL，root 默认走 `auth_socket`——只能 `sudo mysql`
-本地登录，**用空密码从程序里连会报「账号或密码错误」**。所以给系统建一个专用账号：
+Debian 系（UOS）装的数据库，root 默认走 `unix_socket` / `auth_socket` 认证——只能
+`sudo mariadb` 本地登录，**用空密码从程序里连会报「账号或密码错误」**。所以给系统建一个专用账号：
 
 ```bash
-sudo mysql     # 免密进入（root 走系统认证）
+sudo mariadb     # 或 sudo mysql，免密进入（root 走系统认证）
 ```
 
 ```sql
 CREATE DATABASE IF NOT EXISTS house_land
-  DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci;
-CREATE USER IF NOT EXISTS 'hls'@'%'
-  IDENTIFIED WITH mysql_native_password BY '改成足够复杂的密码';
+  DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
+CREATE USER IF NOT EXISTS 'hls'@'%' IDENTIFIED BY '改成足够复杂的密码';
 GRANT ALL PRIVILEGES ON house_land.* TO 'hls'@'%';
 FLUSH PRIVILEGES;
 ```
+
+### 从原来的 MySQL 8 迁到 MariaDB
+
+```bash
+# 1. 老机器导出
+mysqldump -uroot -p --single-transaction --databases house_land > dump.sql
+
+# 2. 排序规则换成 MariaDB 认识的那套
+sed -i 's/utf8mb4_0900_ai_ci/utf8mb4_unicode_ci/g' dump.sql
+
+# 3. 新机器导入
+mariadb -uroot -p < dump.sql
+```
+
+> `assets.polygon`（地图轮廓）在 MariaDB 里是 LONGTEXT，服务端读取时会自动解析成数组，
+> 地图轮廓显示与 MySQL 8 完全一致，不需要额外处理。
 
 > `estate-admin` 项目把两条 SQL 里的 `house_land` 换成 `estate_admin`。
 > 只想让本机访问，可以把 `'hls'@'%'` 写成 `'hls'@'localhost'`。
@@ -317,7 +332,7 @@ cd /opt/house-land-system
 ```
 
 脚本会自动做和 Windows 版 `启动系统.bat` 一样的事：找 Node → 补 `dbconfig.json` →
-装 `mysql2` → 检查 MySQL（没起就 `systemctl` 拉起）→ 首次运行建库建表 →
+装 `mysql2` → 检查数据库（没起就 `systemctl` 拉起）→ 首次运行建库建表 →
 构建前端产物 → 启动服务并打开浏览器。**停止服务按 `Ctrl+C`**。
 
 ### 手动启动（调试用）
@@ -427,13 +442,16 @@ sudo firewall-cmd --permanent --add-port=8789/tcp && sudo firewall-cmd --reload 
 
 ## 九、常见问题（FAQ）
 
-**1. `apt install mysql-server` 装出来是 MariaDB？**
-`mysql --version` 显示 `Distrib 10.x-MariaDB` 即是。本系统**不支持 MariaDB**，
-请卸载后改用第四章「方式 B」官方二进制包或 Docker。
+**1. 装出来的是 MariaDB，能用吗？**
+能用。`mariadb --version` 显示 `Distrib 10.x-MariaDB` 即 MariaDB，本系统**原生支持 MariaDB 10.6+**，
+直接用即可，不必换回 MySQL 8。只有在一种情况下会报错：库/表用了 `utf8mb4_0900_ai_ci` 排序规则
+（MySQL 8 专属）。本项目的建表脚本已统一为 `utf8mb4_unicode_ci`；若你是从旧版 MySQL 8 导出的 SQL，
+按第四章「从原来的 MySQL 8 迁到 MariaDB」替换排序规则即可。
 
 **2. 启动报「数据库账号或密码错误」，但密码肯定没错？**
-Debian 系 apt 装的 MySQL，root 默认 `auth_socket` 插件，只允许 `sudo mysql` 本地登录。
-按第四章末尾建一个专用账号（`hls`），把 `dbconfig.json` 的 `user` 改成它。
+Debian 系 apt 装的 MariaDB / MySQL，root 默认 `unix_socket` / `auth_socket` 插件，
+只允许 `sudo mariadb` 本地登录。按第四章末尾建一个专用账号（`hls`），
+把 `dbconfig.json` 的 `user` 改成它。
 
 **3. 启动报「数据库 xxx 不存在」或「数据表尚未创建」？**
 没跑过建库脚本：`npm run db:init`。

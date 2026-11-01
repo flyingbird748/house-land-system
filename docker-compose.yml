@@ -1,0 +1,63 @@
+# ============================================================
+# 房屋土地信息系统 · Docker Compose
+# 一条命令拉起「应用 + 数据库」两个容器，数据全部持久化
+#
+# 用法：
+#   docker compose up -d              # 首次启动（会自动 build 镜像）
+#   docker compose up -d --build      # 代码更新后重新构建
+#   docker compose down               # 停止并移除容器（数据卷保留）
+#   docker compose logs -f app        # 看应用日志
+#
+# 自定义密码（推荐）：在同目录新建 .env 文件写入
+#   DB_ROOT_PASSWORD=你的root密码
+#   DB_PASSWORD=你的hls密码
+# 不写则用下方默认值（请务必改成复杂密码）
+# ============================================================
+services:
+  db:
+    image: mariadb:10.11
+    container_name: house-land-db
+    restart: unless-stopped
+    environment:
+      MARIADB_ROOT_PASSWORD: ${DB_ROOT_PASSWORD:-ChangeMe_Root_2026}
+      MARIADB_DATABASE: house_land
+      MARIADB_USER: hls
+      MARIADB_PASSWORD: ${DB_PASSWORD:-ChangeMe_hls_2026}
+      TZ: Asia/Shanghai
+    command:
+      - --character-set-server=utf8mb4
+      - --collation-server=utf8mb4_unicode_ci
+    volumes:
+      - db_data:/var/lib/mysql
+    healthcheck:
+      test: ["CMD", "mariadb-admin", "ping", "-h", "127.0.0.1", "-u", "root", "-p$${MARIADB_ROOT_PASSWORD}"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+
+  app:
+    build: .
+    image: house-land-system:1.2.1
+    container_name: house-land-app
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      DB_HOST: db
+      DB_PORT: "3306"
+      DB_USER: hls
+      DB_PASSWORD: ${DB_PASSWORD:-ChangeMe_hls_2026}
+      DB_NAME: house_land
+      HOST: 0.0.0.0
+      PORT: "8789"
+      TZ: Asia/Shanghai
+      NODE_ENV: production
+    ports:
+      - "8789:8789"
+    volumes:
+      - ./data/images:/app/data/images
+
+volumes:
+  db_data:

@@ -163,38 +163,52 @@ Pages.assets = {
     wrap.appendChild(pager);
     load();
 
-    async function load() {
-      const tblWrap = $('.tbl-wrap', bodyWrap);
-      tblWrap.innerHTML = '<div class="empty">加载中…</div>';
-      // 全局单位（左侧单位树）与列表内「单位」筛选取交集
+    // 当前生效的「单位」筛选：全局单位树选择(Scope.unit)与列表内单位筛选取交集
+    function unitFilterInfo() {
       let unitFilter = ListState.unit;
+      let empty = false;
       if (Scope.unit) {
         // 全局单位按「含下级」口径，列表内单位筛选只要落在该子树内即保留
         const scope = new Set(Scope.subtreeNames(Scope.unit));
         unitFilter = ListState.unit.length ? ListState.unit.filter((u) => scope.has(u)) : [Scope.unit];
-        if (!unitFilter.length) {           // 交集为空：不请求，直接显示空表
-          ListState.total = 0;
-          ListState.rows = [];
-          renderTable(tblWrap);
-          renderPager(pager);
-          return;
-        }
+        if (!unitFilter.length) empty = true;   // 交集为空：无匹配记录
+      }
+      return { unitFilter, empty };
+    }
+
+    // 列表加载与「表头全选」共用的筛选参数（保证两者筛选项完全一致）
+    function filterParams() {
+      const { unitFilter } = unitFilterInfo();
+      return {
+        q: ListState.q,
+        category: ListState.category,
+        useStatus: ListState.useStatus,
+        hasTitle: ListState.hasTitle,
+        unit: unitFilter,
+        marked: ListState.marked,
+        areaMin: ListState.areaMin,
+        areaMax: ListState.areaMax,
+        sort: ListState.sort,
+        order: ListState.order,
+      };
+    }
+
+    async function load() {
+      const tblWrap = $('.tbl-wrap', bodyWrap);
+      tblWrap.innerHTML = '<div class="empty">加载中…</div>';
+      const { empty } = unitFilterInfo();
+      if (empty) {           // 交集为空：不请求，直接显示空表
+        ListState.total = 0;
+        ListState.rows = [];
+        renderTable(tblWrap);
+        renderPager(pager);
+        return;
       }
       try {
-        const r = await API.getQ('/api/assets', {
-          q: ListState.q,
-          category: ListState.category,
-          useStatus: ListState.useStatus,
-          hasTitle: ListState.hasTitle,
-          unit: unitFilter,
-          marked: ListState.marked,
-          areaMin: ListState.areaMin,
-          areaMax: ListState.areaMax,
-          sort: ListState.sort,
-          order: ListState.order,
+        const r = await API.getQ('/api/assets', Object.assign(filterParams(), {
           page: ListState.page,
           pageSize: ListState.pageSize,
-        });
+        }));
         ListState.total = r.total;
         ListState.rows = r.rows;
         renderTable(tblWrap);
@@ -264,9 +278,15 @@ Pages.assets = {
       });
       box.appendChild(tbl);
 
-      on($('#ck-all', box), 'change', (e) => {
+      on($('#ck-all', box), 'change', async (e) => {
         const on2 = e.target.checked;
-        ListState.rows.forEach((r) => { if (on2) ListState.selected.add(r.id); else ListState.selected.delete(r.id); });
+        // 选择「当前筛选条件下全部记录」（跨分页），而非仅当前页
+        try {
+          const r = await API.getQ('/api/assets/ids', filterParams());
+          (r.ids || []).forEach((id) => { if (on2) ListState.selected.add(id); else ListState.selected.delete(id); });
+        } catch (err) {
+          toast(err.message, 'err');
+        }
         renderTable(box);
         renderPager(pager);
       });
@@ -444,7 +464,8 @@ function buildToolbar(wrap) {
   on(rst, 'click', () => {
     Object.assign(ListState, { q: '', category: [], useStatus: [], hasTitle: [], unit: [], marked: '', areaMin: '', areaMax: '', page: 1, sort: 'rowNo', order: 'asc' });
     ListState.selected.clear();
-    Pages.assets.render(wrap.closest('.content') || wrap.parentNode);
+    // 用 reloadList：先清空内容容器再渲染，避免叠加出第二个台账版块
+    reloadList(wrap);
   });
   tb.appendChild(rst);
 

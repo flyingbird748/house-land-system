@@ -22,7 +22,7 @@ const time = require('./lib/time.js');
 const repo = require('./lib/repo.js');
 const orgcache = require('./lib/orgcache.js');
 const mysqldb = require('./lib/mysql.js');
-const { parseXlsx } = require('./lib/xlsx.js');
+const { parseXlsx, parseExcel } = require('./lib/xlsx.js');
 const { buildXlsx, buildCsv } = require('./lib/xlsx-writer.js');
 
 const PORT = Number(process.env.PORT || 8789);
@@ -588,6 +588,15 @@ route('GET', /^\/api\/assets$/, async (req, res) => {
   ok(res, r);
 });
 
+// 当前筛选条件下「全部记录」的 id 列表（供表头全选跨分页选中所有匹配记录）
+route('GET', /^\/api\/assets\/ids$/, async (req, res) => {
+  const me = await requireAuth(req, res);
+  if (!me) return;
+  const q = new URL(req.url, 'http://localhost').searchParams;
+  const ids = await repo.assets.listIds(q, org.unitScope(me));
+  ok(res, { ids });
+});
+
 route('GET', /^\/api\/assets\/([^/]+)$/, async (req, res, m) => {
   const me = await requireAuth(req, res);
   if (!me) return;
@@ -787,11 +796,20 @@ route('GET', /^\/api\/geo\/district$/, async (req, res) => {
     seen.add(key);
     targets.push(d);
   });
+  // 江北区/渝北区在部分数据源（如腾讯位置服务）缺失边界，回退绘制两江新区边界，不提示报错
+  const DISTRICT_FALLBACK = { '江北区': '两江新区', '渝北区': '两江新区' };
   const districts = [];
   for (const t of targets) {
-    const r = await mapcfg.district(t.name, { city: t.city, maxOffset: 500 });
+    let r = await mapcfg.district(t.name, { city: t.city, maxOffset: 500 });
+    const fb = DISTRICT_FALLBACK[t.name];
+    if (!r.ok && fb) {
+      const fr = await mapcfg.district(fb, { city: t.city, maxOffset: 500 });
+      if (fr.ok) r = { ...fr, name: fb }; // 回退成功：直接取两江新区边界
+    }
+    // 主查询与回退都失败：仅对这两个区静默跳过（不返回那段报错文案）；其余区保留原提示
+    if (!r.ok && fb) continue;
     districts.push({
-      city: t.city, name: t.name, ok: !!r.ok,
+      city: t.city, name: r.name || t.name, ok: !!r.ok,
       msg: r.msg || '', rings: r.rings || [], source: r.source || '',
     });
   }
@@ -1078,6 +1096,7 @@ route('PUT', /^\/api\/settings\/map$/, async (req, res) => {
     provider: b.provider,
     keys: b.keys,
     center: b.center,
+    endpoints: b.endpoints,
   });
   const changed = [];
   if (next.provider !== before.provider) {
@@ -1160,7 +1179,7 @@ route('POST', /^\/api\/import\/preview$/, async (req, res) => {
   catch (e) { return fail(res, 400, '文件内容解析失败'); }
 
   let parsed;
-  try { parsed = parseXlsx(buf); }
+  try { parsed = parseExcel(buf); }
   catch (e) { return fail(res, 400, '无法解析该 Excel 文件：' + e.message); }
 
   const sheetName = b.sheet && parsed.sheets[b.sheet] ? b.sheet : parsed.sheetNames[0];
@@ -1522,7 +1541,7 @@ route('GET', /^\/api\/import\/template\/info$/, async (req, res) => {
   const { buf, builtin } = readTemplate();
   let info = { builtin, sheets: [], cols: 0, headerRow: 1, seqRow: 5, noteRow: 6, dataRow: 7, matched: 0, unmatched: [] };
   try {
-    const p = parseXlsx(buf);
+    const p = parseExcel(buf);
     const rows = p.sheets[p.sheetNames[0]] || [];
     const hi = detectHeaderRow(rows);
     const headers = (rows[hi] || []).map((h) => (h == null ? '' : String(h)));
@@ -1639,7 +1658,7 @@ bootstrap()
   .catch((e) => {
     console.error('\n[启动失败] 数据库不可用：' + mysqldb.friendlyError(e));
     console.error('  请依次检查：');
-    console.error('    1. MySQL 服务是否已启动（端口 ' + mysqldb.config().port + '）；');
+    console.error('    1. MariaDB / MySQL 服务是否已启动（端口 ' + mysqldb.config().port + '）；');
     console.error('    2. data/dbconfig.json 里的 host / port / user / password / database 是否正确；');
     console.error('    3. 首次使用是否执行过 npm run db:init 建立数据库与数据表；');
     console.error('    4. 驱动是否安装：npm install\n');

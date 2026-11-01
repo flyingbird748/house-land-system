@@ -29,10 +29,10 @@ Pages.import = {
           </div>
           <div class="drop" id="drop">
             <div class="ic">⇪</div>
-            <div class="t">点击选择，或把 .xlsx 文件拖到这里</div>
+            <div class="t">点击选择，或把 .xlsx / .xls 文件拖到这里</div>
             <div class="s">严格兼容《房屋土地统计表》格式，自动识别表头行与字段，支持合并单元格、日期、公式结果值</div>
           </div>
-          <input type="file" id="file" accept=".xlsx,.xlsm" style="display:none">
+          <input type="file" id="file" accept=".xlsx,.xlsm,.xls" style="display:none">
           <div class="muted" style="margin-top:12px;font-size:12px;line-height:1.8">
             · 模板第 1-4 行为表头（合并单元格），第 5 行序号、第 6 行填表说明，<b>数据请从第 7 行开始</b>；<br>
             · 表头行可以不在第一行，系统会自动寻找字段最多的一行；<br>
@@ -85,8 +85,8 @@ Pages.import = {
     on(drop, 'drop', (e) => { const f = e.dataTransfer.files[0]; if (f) upload(f); });
 
     async function upload(file) {
-      if (!/\.xlsx$/i.test(file.name) && !/\.xlsm$/i.test(file.name)) {
-        toast('请上传 .xlsx 格式的 Excel 文件', 'err');
+      if (!/\.xlsx$/i.test(file.name) && !/\.xlsm$/i.test(file.name) && !/\.xls$/i.test(file.name)) {
+        toast('请上传 .xlsx 或 .xls 格式的 Excel 文件', 'err');
         return;
       }
       drop.innerHTML = '<div class="ic">◌</div><div class="t">正在解析 ' + esc(file.name) + ' …</div>';
@@ -270,7 +270,7 @@ Pages.import = {
       on($('#im-cancel', card), 'click', () => {
         ImportState.token = '';
         clear(box2); clear(box3);
-        drop.innerHTML = '<div class="ic">⇪</div><div class="t">点击选择，或把 .xlsx 文件拖到这里</div><div class="s">自动识别表头行与字段，支持合并单元格、日期、公式结果值</div>';
+        drop.innerHTML = '<div class="ic">⇪</div><div class="t">点击选择，或把 .xlsx / .xls 文件拖到这里</div><div class="s">自动识别表头行与字段，支持合并单元格、日期、公式结果值</div>';
       });
 
       on($('#im-go', card), 'click', async () => {

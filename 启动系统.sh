@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ============================================================
-#  房屋土地信息系统 · 统信 UOS / Linux 一键启动脚本
+#  房产土地信息管理系统 · 统信 UOS / Linux 一键启动脚本
 #  与 Windows 版「启动系统.bat」功能一致：
 #    1. 找 Node（PATH 里没有就依次试常见安装位置）
 #    2. 缺 data/dbconfig.json 就生成默认配置
@@ -14,9 +14,9 @@
 
 cd "$(dirname "$0")" || exit 1
 
-PROJECT_NAME="房屋土地信息系统"
-PORT=8789
-DB_NAME="house_land"
+PROJECT_NAME="房产土地信息管理系统"
+PORT=8787
+DB_NAME="estate_admin"
 
 say()  { printf '\033[36m[%s]\033[0m %s\n' "$1" "$2"; }
 warn() { printf '\033[33m[提醒]\033[0m %s\n' "$1"; }
@@ -52,7 +52,7 @@ if [ ! -f data/dbconfig.json ]; then
 }
 EOF
   warn "已生成默认配置（本机 MySQL、root 空密码）。"
-  warn "若 MySQL 在别的机器、root 有密码、或使用了专用账号，请编辑 data/dbconfig.json 后重新运行。"
+  warn "若 MariaDB 在别的机器、root 有密码、或使用了专用账号，请编辑 data/dbconfig.json 后重新运行。"
 fi
 
 # 从配置文件读取实际 host/port（后面探测端口用）
@@ -74,8 +74,8 @@ fi
 port_open() { (exec 3<>"/dev/tcp/$DB_HOST/$DB_PORT") 2>/dev/null; }
 
 if ! port_open; then
-  say "数据库" "$DB_HOST:$DB_PORT 未监听，尝试拉起本机 MySQL 服务..."
-  sudo systemctl start mysql 2>/dev/null || sudo systemctl start mysqld 2>/dev/null || true
+  say "数据库" "$DB_HOST:$DB_PORT 未监听，尝试拉起本机 MariaDB 服务..."
+  sudo systemctl start mariadb 2>/dev/null || sudo systemctl start mysql 2>/dev/null || sudo systemctl start mysqld 2>/dev/null || true
   for _ in $(seq 1 30); do
     port_open && break
     sleep 1
@@ -86,7 +86,7 @@ if port_open; then
   say "数据库" "$DB_HOST:$DB_PORT 已就绪"
 else
   warn "连不上 $DB_HOST:$DB_PORT。"
-  warn "本机 MySQL 请执行：sudo systemctl start mysql"
+  warn "本机 MariaDB 请执行：sudo systemctl start mariadb"
   warn "远程数据库请检查网络与 data/dbconfig.json；仍可继续启动，服务端会给出具体报错。"
 fi
 

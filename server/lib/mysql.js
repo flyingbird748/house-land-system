@@ -183,7 +183,17 @@ function toISO(v) {
   return time.toLocalIso(v);
 }
 
-/** 数据库行 -> 业务对象（camelCase；DATETIME 转 ISO） */
+/**
+ * JSON 列清单（MySQL / MariaDB 差异适配）。
+ *
+ * MySQL 8 有真正的 JSON 类型，驱动 mysql2 会**自动**把它解析成对象/数组；
+ * MariaDB 的 JSON 只是 LONGTEXT 的别名（带 CHECK json_valid），取回来是**字符串**，
+ * 上层 `Array.isArray(a.polygon)` 会直接失效 —— 地图轮廓/多边形就画不出来了。
+ * 这里统一在行转换阶段解析，使两种数据库对上层表现完全一致。
+ */
+const JSON_COLUMNS = new Set(['polygon']);
+
+/** 数据库行 -> 业务对象（camelCase；DATETIME 转 ISO；JSON 列统一解析） */
 function camelizeRow(row) {
   if (!row || typeof row !== 'object') return row;
   const out = {};
@@ -191,6 +201,11 @@ function camelizeRow(row) {
     const ck = camel(k);
     let v = row[k];
     if (v instanceof Date) v = toISO(v);
+    // MariaDB 下 JSON 列返回字符串：解析失败时保持原值，不要吞掉数据
+    if (JSON_COLUMNS.has(k) && typeof v === 'string') {
+      const t = v.trim();
+      if (t) { try { v = JSON.parse(t); } catch (e) { /* 不是合法 JSON，原样返回 */ } }
+    }
     out[ck] = v;
   }
   return out;
@@ -206,7 +221,7 @@ function camelizeRows(rows) {
 /**
  * 表名 -> { 列名: 最大字符数 }，来自 information_schema，按需加载并长期缓存。
  *
- * 为什么需要：MySQL 严格模式下写入超长字符串会抛 ER_DATA_TOO_LONG
+ * 为什么需要：MySQL 严格模式下，写入超长字符串会抛 ER_DATA_TOO_LONG
  * （"Data too long for column 'title_no' at row 1"），整次导入 / 保存直接 500 失败，
  * 用户只看到一个不知所云的数据库报错。这里在写入前把超长文本截断到列上限，
  * 保证「能导进去」，超长情况由上层（导入预览 / 结果）明确提示。

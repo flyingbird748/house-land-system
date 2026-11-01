@@ -23,6 +23,28 @@ const DEFAULT_MAP = () => ({
   center: Object.assign({}, DEFAULT_CENTER),
 });
 
+/** 各服务商默认接口地址：sdkBase = JS SDK 加载地址；apiBase = 服务端数据接口地址
+ *  （地理编码 / 搜索 / 逆编码 / 行政区划边界）。系统管理员可在「系统设置 → 地图服务」中覆盖，
+ *  用于内网通过自建网关 / 反向代理访问地图服务。 */
+const DEFAULT_ENDPOINTS = {
+  tmap:     { sdkBase: 'https://map.qq.com/api/gljs',     apiBase: 'https://apis.map.qq.com' },
+  tianditu: { sdkBase: 'https://api.tianditu.gov.cn/api', apiBase: 'https://api.tianditu.gov.cn' },
+};
+
+/** 规整接口地址：去除首尾空白与末尾斜杠；为空时回落默认地址 */
+function normEndpoint(v, dflt) {
+  const s = String(v == null ? '' : v).trim();
+  if (!s) return dflt || '';
+  return s.replace(/\/+$/, '');
+}
+
+/** 拼接接口基址与路径，自动避免双斜杠 */
+function joinEndpoint(base, path) {
+  const b = String(base || '').replace(/\/+$/, '');
+  const p = String(path || '').replace(/^\/+/, '');
+  return b + '/' + p;
+}
+
 /**
  * 服务商清单：name/label 用于设置页展示，steps 是「如何注册并获取 Key」的指引。
  * 新增服务商时只需在这里加一项，并在前端 web/src/00-geo.js 里实现对应适配器。
@@ -87,6 +109,18 @@ async function get() {
     keys: Object.assign({}, base.keys, cur.keys || {}),
     center: Object.assign({}, base.center, cur.center || {}),
   };
+  // 接口地址：默认 < 已存（留空则回落默认）
+  const eps = (cur.endpoints && typeof cur.endpoints === 'object') ? cur.endpoints : {};
+  const endpoints = {};
+  PROVIDER_KEYS.forEach((k) => {
+    const d = DEFAULT_ENDPOINTS[k] || { sdkBase: '', apiBase: '' };
+    const e = eps[k] || {};
+    endpoints[k] = {
+      sdkBase: normEndpoint(e.sdkBase, d.sdkBase),
+      apiBase: normEndpoint(e.apiBase, d.apiBase),
+    };
+  });
+  out.endpoints = endpoints;
   return out;
 }
 
@@ -106,6 +140,18 @@ async function set(patch) {
     lng: Number.isFinite(cg) ? Math.max(-180, Math.min(180, cg)) : DEFAULT_CENTER.lng,
     zoom: Number.isFinite(cz) ? Math.max(1, Math.min(20, Math.round(cz))) : DEFAULT_CENTER.zoom,
   };
+  // 接口地址：默认 < 已存 < 提交（留空保存即回落默认）
+  const eps = (patch.endpoints && typeof patch.endpoints === 'object') ? patch.endpoints : {};
+  const endpoints = {};
+  PROVIDER_KEYS.forEach((k) => {
+    const d = DEFAULT_ENDPOINTS[k] || { sdkBase: '', apiBase: '' };
+    const e = eps[k] || {};
+    endpoints[k] = {
+      sdkBase: normEndpoint(e.sdkBase, d.sdkBase),
+      apiBase: normEndpoint(e.apiBase, d.apiBase),
+    };
+  });
+  next.endpoints = endpoints;
   await repo.settings.set('map', next);
   return next;
 }
@@ -117,6 +163,7 @@ async function adminView() {
     map: c,
     providers: PROVIDERS,
     defaultCenter: DEFAULT_CENTER,
+    defaultEndpoints: DEFAULT_ENDPOINTS,
   };
 }
 
@@ -133,6 +180,7 @@ async function publicConfig() {
     key,
     hasKey: !!key,
     center: c.center,
+    endpoints: c.endpoints,
   };
 }
 
@@ -168,6 +216,14 @@ function httpJson(url, timeoutMs) {
   });
 }
 
+/** 取某服务商的「数据接口地址」（已回落默认） */
+async function apiBaseOf(pk) {
+  const c = await get();
+  const d = DEFAULT_ENDPOINTS[pk] || DEFAULT_ENDPOINTS.tmap;
+  const e = (c.endpoints && c.endpoints[pk]) || {};
+  return normEndpoint(e.apiBase, d.apiBase);
+}
+
 /** 连通性测试：用一次地理编码请求验证 Key 是否可用 */
 async function testKey(provider, key) {
   const k = String(key || '').trim();
@@ -176,16 +232,17 @@ async function testKey(provider, key) {
       ? { ok: false, msg: '未填写 Key：将尝试使用运行环境的免密钥代理（仅内置预览环境有效）' }
       : { ok: false, msg: '未填写密钥 tk，无法验证' };
   }
+  const base = await apiBaseOf(provider);
   try {
     if (provider === 'tianditu') {
-      const url = 'https://api.tianditu.gov.cn/geocoder?ds=' + encodeURIComponent(JSON.stringify({ keyWord: '重庆市江北区' })) + '&tk=' + encodeURIComponent(k);
+      const url = joinEndpoint(base, 'geocoder?ds=' + encodeURIComponent(JSON.stringify({ keyWord: '重庆市江北区' })) + '&tk=' + encodeURIComponent(k));
       const r = await httpJson(url, 8000);
       const j = r.json || {};
       if (r.status !== 200) return { ok: false, msg: 'HTTP ' + r.status + '，天地图未返回正常结果' };
       if (j.status === '0' && j.location) return { ok: true, msg: '地理编码正常：重庆市江北区 → ' + j.location.lon + ', ' + j.location.lat };
       return { ok: false, msg: '天地图返回：' + (j.msg || j.status || r.text.slice(0, 120)) + '（若为「无权限」，请确认该密钥是「服务端」应用且已勾选地理编码服务）' };
     }
-    const url = 'https://apis.map.qq.com/ws/geocoder/v1/?address=' + encodeURIComponent('重庆市江北区') + '&key=' + encodeURIComponent(k);
+    const url = joinEndpoint(base, 'ws/geocoder/v1/?address=' + encodeURIComponent('重庆市江北区') + '&key=' + encodeURIComponent(k));
     const r = await httpJson(url, 8000);
     const j = r.json || {};
     if (r.status !== 200) return { ok: false, msg: 'HTTP ' + r.status + '，腾讯位置服务未返回正常结果' };
@@ -203,9 +260,10 @@ async function geocode(address) {
   const key = (c.keys[c.provider] || '').trim();
   const addr = String(address || '').trim();
   if (!addr || !key) return null;
+  const base = await apiBaseOf(c.provider);
   try {
     if (c.provider === 'tianditu') {
-      const url = 'https://api.tianditu.gov.cn/geocoder?ds=' + encodeURIComponent(JSON.stringify({ keyWord: addr })) + '&tk=' + encodeURIComponent(key);
+      const url = joinEndpoint(base, 'geocoder?ds=' + encodeURIComponent(JSON.stringify({ keyWord: addr })) + '&tk=' + encodeURIComponent(key));
       const r = await httpJson(url, 8000);
       const j = r.json || {};
       if (j.status === '0' && j.location) {
@@ -215,7 +273,7 @@ async function geocode(address) {
       }
       return null;
     }
-    const url = 'https://apis.map.qq.com/ws/geocoder/v1/?address=' + encodeURIComponent(addr) + '&key=' + encodeURIComponent(key);
+    const url = joinEndpoint(base, 'ws/geocoder/v1/?address=' + encodeURIComponent(addr) + '&key=' + encodeURIComponent(key));
     const r = await httpJson(url, 8000);
     const j = r.json || {};
     if (j.status === 0 && j.result && j.result.location) {
@@ -242,13 +300,14 @@ async function search(keyword, limit) {
   if (!kw) return { ok: false, msg: '缺少搜索关键词', items: [] };
   if (!key) return { ok: false, msg: '未配置地图服务密钥，无法搜索地点', items: [] };
 
+  const base = await apiBaseOf(c.provider);
   try {
     if (c.provider === 'tianditu') {
       // 天地图搜索服务 v2：queryType=12 普通搜索，mapBound 限定中国范围
       const postStr = JSON.stringify({
         keyWord: kw, level: 12, mapBound: '73,3,136,54', queryType: 12, count: n, start: 0,
       });
-      const url = 'https://api.tianditu.gov.cn/v2/search?postStr=' + encodeURIComponent(postStr)
+      const url = joinEndpoint(base, 'v2/search?postStr=' + encodeURIComponent(postStr))
         + '&type=query&tk=' + encodeURIComponent(key);
       const r = await httpJson(url, 8000);
       const j = r.json || {};
@@ -269,7 +328,7 @@ async function search(keyword, limit) {
     }
 
     // 腾讯位置服务：关键词输入提示（WebServiceAPI）
-    const url = 'https://apis.map.qq.com/ws/place/v1/suggestion/?keyword=' + encodeURIComponent(kw)
+    const url = joinEndpoint(base, 'ws/place/v1/suggestion/?keyword=' + encodeURIComponent(kw))
       + '&page_size=' + n + '&key=' + encodeURIComponent(key);
     const r = await httpJson(url, 8000);
     const j = r.json || {};
@@ -297,9 +356,10 @@ async function reverse(lng, lat) {
   const c = await get();
   const key = (c.keys[c.provider] || '').trim();
   if (!key || !Number.isFinite(lng) || !Number.isFinite(lat)) return '';
+  const base = await apiBaseOf(c.provider);
   try {
     if (c.provider === 'tianditu') {
-      const url = 'https://api.tianditu.gov.cn/geocoder?postStr='
+      const url = joinEndpoint(base, 'geocoder?postStr=')
         + encodeURIComponent(JSON.stringify({ lon: Number(lng.toFixed(6)), lat: Number(lat.toFixed(6)), ver: 1 }))
         + '&type=geocode&tk=' + encodeURIComponent(key);
       const r = await httpJson(url, 8000);
@@ -307,7 +367,7 @@ async function reverse(lng, lat) {
       const res = j.result || {};
       return String(res.formatted_address || (res.addressComponent && res.addressComponent.address) || '');
     }
-    const url = 'https://apis.map.qq.com/ws/geocoder/v1/?location=' + encodeURIComponent(lat + ',' + lng) + '&key=' + encodeURIComponent(key);
+    const url = joinEndpoint(base, 'ws/geocoder/v1/?location=' + encodeURIComponent(lat + ',' + lng) + '&key=' + encodeURIComponent(key));
     const r = await httpJson(url, 8000);
     const j = r.json || {};
     if (j.status === 0 && j.result) {
@@ -373,9 +433,9 @@ function flatToRing(flat) {
 /** 腾讯行政区划索引缓存（struct_type=1 嵌套结构，含父子关系） */
 let LIST_IDX = null;
 
-async function tmapIndex(key) {
+async function tmapIndex(key, base) {
   if (LIST_IDX) return LIST_IDX;
-  const r = await httpJson('https://apis.map.qq.com/ws/district/v1/list?struct_type=1&key=' + encodeURIComponent(key), 15000);
+  const r = await httpJson(joinEndpoint(base, 'ws/district/v1/list?struct_type=1&key=' + encodeURIComponent(key)), 15000);
   const idx = new Map();
   (function walk(ns, parent) {
     (ns || []).forEach((n) => {
@@ -413,8 +473,8 @@ function lookupDistrict(idx, nm, city) {
 }
 
 /** 腾讯：区县名 → adcode → 边界多边形（文档要求 get_polygon 仅在 keyword 为单个 adcode 时生效） */
-async function districtTmap(nm, key, mo, city) {
-  const idx = await tmapIndex(key);
+async function districtTmap(nm, key, mo, city, base) {
+  const idx = await tmapIndex(key, base);
   const hit = lookupDistrict(idx, nm, city);
   if (!hit) {
     return {
@@ -425,7 +485,7 @@ async function districtTmap(nm, key, mo, city) {
       rings: [],
     };
   }
-  const d = await httpJson('https://apis.map.qq.com/ws/district/v1/search?keyword='
+  const d = await httpJson(joinEndpoint(base, 'ws/district/v1/search?keyword=')
     + encodeURIComponent(hit.id) + '&get_polygon=2&max_offset=' + mo + '&key=' + encodeURIComponent(key), 12000);
   const it = (((d.json || {}).result || [])[0] || [])[0];
   if (!it || !it.polygon || !it.polygon.length) {
@@ -440,12 +500,12 @@ async function districtTmap(nm, key, mo, city) {
  * 天地图：行政区划查询（administrative），返回境界面 rings。
  * 天地图是国家基础地理信息数据源，区县数据比商业地图厂商完整（含江北、渝北等）。
  */
-async function districtTianditu(nm, key) {
+async function districtTianditu(nm, key, base) {
   const postStr = JSON.stringify({
     searchWord: { keyword: nm, level: 12, dataType: 'year' },
     searchType: '1', needAll: 'true',
   });
-  const r = await httpJson('https://api.tianditu.gov.cn/administrative?postStr='
+  const r = await httpJson(joinEndpoint(base, 'administrative?postStr=')
     + encodeURIComponent(postStr) + '&type=query&tk=' + encodeURIComponent(key), 12000);
   const j = r.json || {};
   if (j.status !== '0') {
@@ -499,11 +559,12 @@ async function district(name, opts) {
   const ck = src + '|' + (city || '-') + '|' + nm + '|' + mo;
   if (DIST_CACHE.has(ck)) return DIST_CACHE.get(ck);
 
+  const base = await apiBaseOf(src);
   let out;
   try {
     out = useTd
-      ? await districtTianditu(nm, key)
-      : await districtTmap(nm, key, mo, city);
+      ? await districtTianditu(nm, key, base)
+      : await districtTmap(nm, key, mo, city, base);
   } catch (e) {
     out = { ok: false, msg: '行政区划边界获取失败：' + (e.message || String(e)), rings: [] };
   }
@@ -526,7 +587,7 @@ function parseUnitDistrict(unitName) {
 }
 
 module.exports = {
-  PROVIDERS, PROVIDER_KEYS, DEFAULT_CENTER,
+  PROVIDERS, PROVIDER_KEYS, DEFAULT_CENTER, DEFAULT_ENDPOINTS,
   get, set, adminView, publicConfig, maskKey,
   testKey, geocode, reverse, search,
   district, parseUnitDistrict,
