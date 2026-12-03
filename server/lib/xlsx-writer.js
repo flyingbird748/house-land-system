@@ -398,4 +398,4 @@ function buildCsv(rows) {
   return Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from(out.join('\r\n'), 'utf8')]);
 }
 
-module.exports = { buildXlsx, buildCsv, crc32, colName };
+module.exports = { buildXlsx, buildCsv, buildZip, crc32, colName };

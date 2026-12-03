@@ -487,4 +487,4 @@ function parseExcel(buffer) {
   }
 }
 
-module.exports = { parseXlsx, parseXls, parseExcel, isXlsBuffer, isXlsxBuffer, colToIndex, serialToISODate };
+module.exports = { parseXlsx, parseXls, parseExcel, isXlsBuffer, isXlsxBuffer, colToIndex, serialToISODate, readZip, readEntry };

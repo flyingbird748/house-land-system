@@ -1,0 +1,49 @@
+房产土地信息系统 1.4.13 — 麒麟 V10 SP3 arm64 全离线安装包
+============================================================
+
+【适用环境】
+  系统：Kylin Linux Advanced Server V10 (Tercel)，aarch64 (arm64)
+  glibc 2.28 及同代；服务器版（无图形桌面）亦可，本包不含托盘。
+  权限：可 sudo / root。
+  全离线：内置 MySQL 8.0.41 + Node 22 + 应用，安装过程不联网、不 apt。
+
+【安装】
+  1. 把本 tar.gz 传到目标机任意目录，解压：
+       tar -xzf house-land-system-1.4.13-kylin-arm64-offline.tar.gz
+  2. 进入解压目录，一键安装：
+       cd house-land-system-1.4.13-kylin-arm64
+       sudo ./install.sh
+  3. 脚本自动完成：处理预装 MariaDB 占用 3306 → 解压内置 MySQL/Node
+     → 初始化数据库 → 设置 root 密码 → 建库建表 → 安装并启动 systemd 服务。
+  4. 看到「安装完成」后浏览器访问 http://服务器IP:8789
+     后台账号 admin / admin123（首次登录请改密）。
+
+【数据库】
+  类型：MySQL 8.0.41（内置，独立于系统预装 MariaDB，数据目录
+        /var/lib/house-land-mysql，不碰系统库）。
+  账号：root
+  密码：1Hmzj
+  连接：127.0.0.1:3306 / 库 house_land
+  配置：/opt/house-land-system/data/dbconfig.json（权限 640）。
+
+【常用运维】
+  启动/停止：  sudo house-land start | stop
+  服务状态：   systemctl status house-land mysql-house-land
+  应用日志：   journalctl -u house-land -f
+               /var/log/house-land-system/server.log
+  数据库日志： /var/log/house-land-mysql/error.log
+  卸载：       sudo ./uninstall.sh（默认保留数据）
+
+【升级（覆盖安装）】
+  新版本重跑 sudo ./install.sh 即可：检测到数据目录已存在会跳过初始化、
+  保留原有资产数据，只覆盖程序文件与配置。注意升级时会用包内密码
+  重写 dbconfig.json；若你改过数据库密码，请先备份并在升级后改回。
+
+【端口】
+  应用 8789（可在 /etc/house-land/ 不改，端口由 systemd 环境 PORT 指定）。
+  数据库 3306；如系统另有服务占用，安装脚本会先停预装 MariaDB。
+
+【注意】
+  × 不要卸载系统预装 MariaDB 的数据目录，安装脚本只是停用其服务。
+  × 首次登录后尽快修改 admin 密码与数据库 root 密码。
+  × 本包不内置托盘（服务器版无桌面，托盘无意义）。

@@ -1,0 +1,23 @@
+[Unit]
+Description=房产土地信息系统 (house-land-system)
+After=network.target mysql-house-land.service
+Wants=mysql-house-land.service
+Requires=mysql-house-land.service
+
+[Service]
+Type=simple
+User=hlsapp
+Group=hlsapp
+WorkingDirectory=/opt/house-land-system
+Environment=NODE_ENV=production
+Environment=TZ=Asia/Shanghai
+Environment=HOST=0.0.0.0
+Environment=PORT=8789
+ExecStart=/opt/house-land-system/runtime/node /opt/house-land-system/server/server.js
+Restart=always
+RestartSec=3
+StandardOutput=append:/var/log/house-land-system/server.log
+StandardError=append:/var/log/house-land-system/server.log
+
+[Install]
+WantedBy=multi-user.target

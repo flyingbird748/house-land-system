@@ -31,6 +31,199 @@ function on(node, ev, fn, opts) {
 
 function clear(node) { while (node && node.firstChild) node.removeChild(node.firstChild); return node; }
 
+/* ------------------------------ 多选下拉（台账 / 房产预览筛选共用） ------------------------------ */
+/**
+ * 按钮 + 勾选面板式多选下拉。空选 = 全部。
+ * cfg: { options:[字符串], selected:[字符串], label:'', width:118, labelMap:{值:显示名},
+ *        allLabel:'全部', onChange(values) }
+ * 返回：{ el, value(), set(arr), setOptions(list, prune), close() }
+ */
+let _mselDocBound = false;
+function bindMultiSelectDoc() {
+  if (_mselDocBound) return;
+  _mselDocBound = true;
+  document.addEventListener('mousedown', (e) => {
+    $$('.msel.open').forEach((w) => { if (!w.contains(e.target)) w.classList.remove('open'); });
+  });
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') $$('.msel.open').forEach((w) => w.classList.remove('open'));
+  });
+}
+
+function multiSelect(cfg) {
+  const c = cfg || {};
+  bindMultiSelectDoc();
+  const el = h('<div class="msel"></div>');
+  if (c.width) el.style.width = c.width + 'px';
+  const btn = h('<button type="button" class="sel msel-btn"></button>');
+  const pop = h('<div class="msel-pop"></div>');
+  const bar = h('<div class="msel-bar"><span class="link" data-a="all">全选</span><span class="link" data-a="none">清空</span><span class="link" data-a="close">收起</span></div>');
+  const list = h('<div class="msel-list"></div>');
+  pop.appendChild(bar); pop.appendChild(list);
+  el.appendChild(btn); el.appendChild(pop);
+
+  let options = (c.options || []).slice();
+  let selected = Array.isArray(c.selected) ? c.selected.slice() : [];
+  const text = (v) => (c.labelMap && c.labelMap[v]) || v;
+  const emit = () => { if (typeof c.onChange === 'function') c.onChange(selected.slice()); };
+
+  function paintBtn() {
+    const pre = c.label ? c.label + '：' : '';
+    if (!selected.length) btn.textContent = pre + (c.allLabel || '全部');
+    else if (selected.length === 1) btn.textContent = pre + text(selected[0]);
+    else btn.textContent = pre + '已选 ' + selected.length + ' 项';
+    btn.title = selected.length ? selected.map(text).join(' / ') : '全部（未限制）';
+    btn.classList.toggle('on', selected.length > 0);
+  }
+  // 只重建一次面板 DOM；勾选变化仅同步状态，避免连续点选时节点被替换、键盘焦点丢失
+  function syncList() {
+    const all = $('.msel-all', list);
+    if (all) {
+      const on0 = selected.length === 0;
+      $('input', all).checked = on0;
+      all.classList.toggle('on', on0);
+    }
+    $$('.msel-i[data-v]', list).forEach((row) => {
+      const v = row.dataset.v;
+      const on0 = selected.indexOf(v) >= 0;
+      $('input', row).checked = on0;
+      row.classList.toggle('on', on0);
+    });
+  }
+  function paintList() {
+    clear(list);
+    const allRow = h('<label class="msel-i msel-all"><input type="checkbox"><span>全部（不限）</span></label>');
+    on($('input', allRow), 'change', (e) => {
+      if (!e.target.checked) return;
+      selected = []; syncList(); paintBtn(); emit();
+    });
+    list.appendChild(allRow);
+    options.forEach((v) => {
+      const row = h(`<label class="msel-i" data-v="${esc(v)}"><input type="checkbox"><span>${esc(text(v))}</span></label>`);
+      on($('input', row), 'change', (e) => {
+        if (e.target.checked) { if (selected.indexOf(v) < 0) selected.push(v); }
+        else selected = selected.filter((x) => x !== v);
+        syncList(); paintBtn(); emit();
+      });
+      list.appendChild(row);
+    });
+    syncList();
+  }
+
+  on(btn, 'click', (e) => {
+    e.stopPropagation();
+    const open = !el.classList.contains('open');
+    $$('.msel.open').forEach((w) => w.classList.remove('open'));
+    el.classList.toggle('open', open);
+  });
+  $$('[data-a]', bar).forEach((b) => on(b, 'click', (e) => {
+    e.stopPropagation();
+    if (b.dataset.a === 'all') selected = options.slice();
+    else if (b.dataset.a === 'none') selected = [];
+    else { el.classList.remove('open'); return; }
+    syncList(); paintBtn(); emit();
+  }));
+
+  paintList(); paintBtn();
+  return {
+    el,
+    value: () => selected.slice(),
+    set(arr, silent) {
+      selected = (arr || []).slice();
+      syncList(); paintBtn();
+      if (!silent) emit();
+    },
+    /** prune=true：候选值变化后剔除已不存在的旧选中项（房产预览切换单位用） */
+    setOptions(list2, prune) {
+      const next = (list2 || []).slice();
+      const same = JSON.stringify(options) === JSON.stringify(next);
+      options = next;
+      if (prune) selected = selected.filter((v) => options.indexOf(v) >= 0);
+      if (same && !prune) return;          // 候选值没变：不重建面板，保持展开与勾选状态
+      paintList(); paintBtn();
+    },
+    close() { el.classList.remove('open'); },
+  };
+}
+
+/* ------------------------------ 侧栏：折叠 + 拖拽改宽 ------------------------------ */
+/**
+ * 让房产预览 / 地图标注页左侧「资产信息栏」（.map-side）支持：
+ *   - 拖拽右边缘手柄改变宽度（记忆在 localStorage，按 key 区分页面）；
+ *   - 折叠收起 / 展开（折叠按钮在手柄中部，展开浮动按钮在地图区左上角）。
+ * 折叠状态同样记忆。窄屏（≤980px 侧栏转为上下布局）自动隐藏拖拽手柄。
+ * 宽度变化后派发 window resize，让地图引擎自适应重绘。
+ */
+function setupAssetSidePanel(page, key) {
+  const side = page.querySelector('.map-side');
+  if (!side || side.__sideReady) return;
+  side.__sideReady = true;
+  const LS_W = 'side-w-' + key, LS_C = 'side-c-' + key;
+  const MIN = 240, MAX = 600;
+  const isNarrow = () => window.innerWidth <= 980;
+  const clamp = (v) => Math.max(MIN, Math.min(MAX, v | 0));
+
+  const apply = (w) => {
+    if (isNarrow()) { side.style.width = ''; side.style.flex = ''; return; }
+    w = clamp(w);
+    side.style.width = w + 'px';
+    side.style.flex = '0 0 ' + w + 'px';
+  };
+
+  const grip = h('<div class="side-resizer" title="拖拽调整信息栏宽度">'
+    + '<div class="side-collapse-btn" title="收起信息栏">‹</div></div>');
+  const fab = h('<button class="side-fab" title="展开信息栏">›</button>');
+  side.appendChild(grip);
+  page.appendChild(fab);
+  const btn = grip.querySelector('.side-collapse-btn');
+
+  let raf = 0;
+  const notify = () => window.dispatchEvent(new Event('resize')); // 让地图自适应
+  const notifyT = () => { if (raf) return; raf = requestAnimationFrame(() => { raf = 0; notify(); }); };
+  const syncGrip = () => { grip.style.display = isNarrow() ? 'none' : ''; };
+  syncGrip();
+
+  let w0 = parseInt(localStorage.getItem(LS_W) || '340', 10);
+  if (isNaN(w0)) w0 = 340;
+  apply(w0);
+
+  const setCollapsed = (c) => {
+    side.classList.toggle('collapsed', c);
+    page.classList.toggle('collapsed-side', c);
+    localStorage.setItem(LS_C, c ? '1' : '0');
+    setTimeout(notify, 220);
+  };
+  if (localStorage.getItem(LS_C) === '1') setCollapsed(true);
+  btn.addEventListener('click', (e) => { e.stopPropagation(); setCollapsed(true); });
+  fab.addEventListener('click', () => setCollapsed(false));
+
+  grip.addEventListener('mousedown', (e) => {
+    if (e.target === btn || isNarrow()) return; // 折叠按钮 / 窄屏不拖拽
+    e.preventDefault();
+    side.classList.add('dragging'); grip.classList.add('drag');
+    const startX = e.clientX;
+    const startW = side.getBoundingClientRect().width;
+    const move = (ev) => {
+      apply(startW + (ev.clientX - startX));
+      localStorage.setItem(LS_W, String(parseInt(side.style.width, 10) || w0));
+      notifyT();
+    };
+    const up = () => {
+      side.classList.remove('dragging'); grip.classList.remove('drag');
+      document.removeEventListener('mousemove', move);
+      document.removeEventListener('mouseup', up);
+      notify();
+    };
+    document.addEventListener('mousemove', move);
+    document.addEventListener('mouseup', up);
+  });
+
+  window.addEventListener('resize', () => {
+    syncGrip();
+    if (!isNarrow() && !side.classList.contains('collapsed')) apply(parseInt(localStorage.getItem(LS_W) || '340', 10));
+  });
+}
+
 /* ------------------------------ 地图实例释放 ------------------------------ */
 
 /**
@@ -148,11 +341,12 @@ function colorOf(map, key, i) {
  * 口径（优先级从上到下，命中即返回）：
  *   褐色 legacy：已拆除 / 入驻行政服务中心 / 勾选「历史遗留问题」
  *   红色 idle  ：闲置
- *   紫色 borrow：借用
+ *   紫色 borrow：借入 / 租入（含历史值「借用」）
  *   黄色 rent  ：出租 或 出借
  *   蓝色 office：自用 且 办公用途（用途=办公 或 分类=办公用房）
  *   绿色 other ：其余
- * 「历史遗留问题」是人工勾选的特殊标记，优先级最高，否则勾了也看不出来。
+ * 「历史遗留问题」是人工勾选的特殊标记，优先级最高，否则勾了也看不出来；
+ * 使用状态选项与导入模板一致：自用 / 出借 / 出租 / 闲置 / 借入 / 租入 / 其他。
  */
 const PROP_COLOR = {
   legacy: '#8a5a2b', // 褐
@@ -166,7 +360,7 @@ const PROP_COLOR = {
 const PROP_LABEL = {
   legacy: '已拆除 / 入驻中心 / 历史遗留',
   idle: '闲置',
-  borrow: '借用',
+  borrow: '借入 / 租入',
   rent: '出租出借',
   office: '自用办公用房',
   other: '其他',
@@ -183,7 +377,7 @@ function propertyKind(a) {
   const cat = String(o.category || '').trim();
   if (st === '已拆除' || st === '入驻行政服务中心' || String(o.historicalIssue || '').trim() === '是') return 'legacy';
   if (st === '闲置') return 'idle';
-  if (st === '借用') return 'borrow';
+  if (st === '借入' || st === '租入' || st === '借用') return 'borrow';
   if (st === '出租' || st === '出借') return 'rent';
   if (st === '自用' && (pur === '办公' || cat === '办公用房')) return 'office';
   return 'other';
@@ -260,7 +454,7 @@ function modal(opts) {
   return { mask, body, foot, close };
 }
 
-function confirmDlg(msg, title) {
+function confirmDlg(msg, title, okText) {
   return new Promise((resolve) => {
     let done = false;
     const fin = (v) => { if (!done) { done = true; resolve(v); } };
@@ -272,7 +466,7 @@ function confirmDlg(msg, title) {
       // 若顺序颠倒，点「确定」也会得到 false（历史 bug）。
       buttons: [
         { text: '取消', onClick: (c) => { fin(false); c(); } },
-        { text: '确定', cls: 'pri', onClick: (c) => { fin(true); c(); } },
+        { text: okText || '确定', cls: 'pri', onClick: (c) => { fin(true); c(); } },
       ],
       onClose: () => fin(false),
     });
@@ -282,12 +476,26 @@ function confirmDlg(msg, title) {
 /* ------------------------------ 接口 ------------------------------ */
 
 const API = (function () {
-  const DEFAULT_PORT = 8789;   // 本项目端口（estate-admin 为 8787，同步代码时勿改）
+  // 页面由本服务同源提供，API 一律走相对路径。服务端口由 PORT 环境变量决定：
+  // Windows 把 8700-8799 设为保留端口，运行期实际是 9001（estate-admin 为 9000），
+  // 若把源码里的默认端口硬拼进请求地址，就会连到无人监听的 8789/8787。
+  const LEGACY_PORT = 8789;   // 仅 file:// 兜底用（estate-admin 为 8787，同步代码时勿改）
   let base = localStorage.getItem('apiBase');
+  // 旧版本曾把默认端口硬编码并缓存进 apiBase，这类值在本机必然连不上，自动纠正回同源。
+  if (base) {
+    const b = base.replace(/\/+$/, '');
+    if ((b === 'http://127.0.0.1:' + LEGACY_PORT || b === 'http://localhost:' + LEGACY_PORT)
+        && location.port !== String(LEGACY_PORT)) {
+      localStorage.removeItem('apiBase');
+      base = null;
+    }
+  }
   if (!base) {
-    base = (location.hostname === '127.0.0.1' || location.hostname === 'localhost') && location.port === String(DEFAULT_PORT)
+    // http(s)：页面与 API 同源，本机 / 局域网 / 域名一律适用；
+    // file://（直接双击 index.html）才回退到默认端口兜底。
+    base = (location.protocol === 'http:' || location.protocol === 'https:')
       ? ''
-      : `http://127.0.0.1:${DEFAULT_PORT}`;
+      : `http://127.0.0.1:${LEGACY_PORT}`;
   }
 
   return {
@@ -306,7 +514,7 @@ const API = (function () {
           body: body === undefined ? undefined : JSON.stringify(body),
         });
       } catch (e) {
-        throw new Error('无法连接后端服务（' + base + '）。请确认服务已启动：node server/server.js');
+        throw new Error('无法连接后端服务（' + (base || location.origin) + '）。请确认服务已启动：node server/server.js');
       }
       const ct = res.headers.get('content-type') || '';
       if (res.status === 401) {
@@ -364,6 +572,29 @@ async function downloadAuth(pathWithQuery, filename) {
   setTimeout(() => URL.revokeObjectURL(url), 5000);
 }
 
+/** 参数较多时走 POST + JSON body，避免把上千个 ID 拼进 URL 触发 431 */
+async function downloadAuthPost(path, body, filename) {
+  const res = await fetch(API.base + path, {
+    method: 'POST',
+    headers: Object.assign({ 'Content-Type': 'application/json' }, Session.token ? { Authorization: 'Bearer ' + Session.token } : {}),
+    body: JSON.stringify(body || {}),
+  });
+  if (!res.ok) {
+    let msg = '下载失败 ' + res.status;
+    try { const j = await res.json(); if (j && j.error) msg = j.error; } catch (e) { /* 非 JSON 响应 */ }
+    throw new Error(msg);
+  }
+  const blob = await res.blob();
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 5000);
+}
+
 /* ------------------------------ 会话 ------------------------------ */
 
 const Session = {
@@ -392,6 +623,9 @@ const Session = {
   isSysAdmin() { return !!this.user && this.user.role === 'admin'; },
   /** 是否单位管理员（可维护本单位的报告参数） */
   isUnitAdmin() { return !!this.user && this.user.role === 'unitadmin'; },
+  /** 是否绑定到顶级汇总单位（有下级的最上层单位，如国家税务总局重庆市税务局）。
+   *  由后端 publicUser 按层级判定下发；这类用户可查看分析报告的区域组/自定义分组。 */
+  isTopUnitUser() { return !!(this.user && this.user.isTopUnit); },
   /**
    * 当前用户所属单位名称（'' = 未绑定）。
    * 注意：非系统管理员未绑定单位时可见范围为空（与后端 org.js 一致），
@@ -548,13 +782,13 @@ const Scope = {
     if (next === this.unit) return;
     this.unit = next;
     localStorage.setItem(this.key(), next);
-    this.emit();
+    this.emit('unit');
   },
 
   toggle() {
     this.collapsed = !this.collapsed;
     localStorage.setItem(this.key() + ':collapsed', this.collapsed ? '1' : '0');
-    this.emit();
+    this.emit('tree');
   },
 
   /** 单个节点的展开 / 收起 */
@@ -562,14 +796,24 @@ const Scope = {
     if (!id) return;
     this.fold[id] = !this.fold[id];
     localStorage.setItem(this.key() + ':fold', JSON.stringify(this.fold));
-    this.emit();
+    this.emit('tree');
   },
 
   /** 给接口查询串附加当前单位（页面自身的单位筛选由调用方做交集处理） */
   params(extra) { return Object.assign({ unit: this.unit }, extra || {}); },
 
   onChange(fn) { if (typeof fn === 'function') this._subs.push(fn); },
-  emit() { this._subs.slice().forEach((f) => { try { f(); } catch (e) { console.error(e); } }); },
+  /**
+   * 通知订阅者「作用域发生了变化」。
+   * reason='unit'：只切换了当前单位，树结构没变 —— 订阅方刷新右侧内容 +
+   *   更新高亮即可，不必重建单位树（重建会丢滚动位置 / 展开态 / 焦点）。
+   * reason='tree'：折叠状态变化或单位结构增删，树需要重建。
+   * 不传 reason（历史调用，如单位管理改名后兜底）：按完整刷新处理。
+   */
+  emit(reason) {
+    const r = reason || '';
+    this._subs.slice().forEach((f) => { try { f(r); } catch (e) { console.error(e); } });
+  },
 
   reset() {
     this.unit = ''; this.tree = []; this.units = []; this.counts = {}; this.shortNames = {};

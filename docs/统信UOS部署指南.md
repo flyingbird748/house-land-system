@@ -114,7 +114,7 @@ npm config set registry https://registry.npmmirror.com
 本系统**同时适配 MariaDB 与 MySQL 8**，UOS 的 apt 源里默认就是 MariaDB，直接装即可，
 不必再折腾 MySQL 8。
 
-唯一要注意的是排序规则：**不要用 `utf8mb4_unicode_ci`**——那是 MySQL 8 专属，
+唯一要注意的是排序规则：**不要用 `utf8mb4_0900_ai_ci`**——那是 MySQL 8 专属，
 MariaDB 建表会直接报错。本项目的建表脚本已统一使用 `utf8mb4_unicode_ci`（两种数据库都支持）。
 
 装完先核对版本：
@@ -257,10 +257,12 @@ chmod +x 启动系统.sh
   "password": "改成足够复杂的密码",
   "database": "house_land",
   "charset": "utf8mb4",
-  "connectionLimit": 10
+  "connectionLimit": 20
 }
 ```
 
+> `connectionLimit` 是 Node 服务的数据库连接池大小，默认 20；并发用户较多（50 人以上）
+> 或同时有导入 / 导出任务时可适当调大，注意不要超过数据库 `max_connections`（默认 151）。
 > 也可以用环境变量覆盖：`DB_HOST` / `DB_PORT` / `DB_USER` / `DB_PASSWORD` / `DB_NAME`。
 > 数据库不在本机（比如跑在局域网服务器上）时，把 `host` 改成那台机器的 IP。
 

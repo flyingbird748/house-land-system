@@ -80,7 +80,8 @@ CREATE TABLE IF NOT EXISTS `assets` (
   `name`        VARCHAR(300) NOT NULL DEFAULT '' COMMENT '资产名称',
   `sys_name`    VARCHAR(300) NOT NULL DEFAULT '' COMMENT '资产系统内资产名称',
   `use_unit`    VARCHAR(300) NOT NULL DEFAULT '' COMMENT '使用单位（使用人）',
-  `use_status`  VARCHAR(32)  NOT NULL DEFAULT '' COMMENT '自用/出借/出租/闲置/借用/已拆除/其他',
+  `use_status`  VARCHAR(32)  NOT NULL DEFAULT '' COMMENT '自用/出借/出租/闲置/借入/租入/其他',
+  `use_status_detail` VARCHAR(200) NOT NULL DEFAULT '' COMMENT '详细使用状态',
   `asset_no`    VARCHAR(100) NOT NULL DEFAULT '' COMMENT '资产编号',
   `category`    VARCHAR(32)  NOT NULL DEFAULT '' COMMENT '办公用房/其他用房/住宅/车库/周转房/土地/其他',
   `purpose`     VARCHAR(32)  NOT NULL DEFAULT '' COMMENT '办公/周转房/住宅/其他/商业',
@@ -115,14 +116,19 @@ CREATE TABLE IF NOT EXISTS `assets` (
 
   -- 使用与处置
   `idle_long`   VARCHAR(8)   NOT NULL DEFAULT '' COMMENT '是否长期闲置',
+  `idle_long_start`  VARCHAR(64) NOT NULL DEFAULT '' COMMENT '长期闲置起始时间',
   `idle_stage`  VARCHAR(8)   NOT NULL DEFAULT '' COMMENT '是否阶段性闲置',
+  `idle_stage_start` VARCHAR(64) NOT NULL DEFAULT '' COMMENT '阶段性闲置起始时间',
   `rented_out`  VARCHAR(16)  NOT NULL DEFAULT '' COMMENT '是否出租出借',
-  `rent_term`   VARCHAR(200) NOT NULL DEFAULT '' COMMENT '出租出借期限',
+  `rent_party`  VARCHAR(200) NOT NULL DEFAULT '' COMMENT '出租出借单位（个人）',
+  `rent_term`   VARCHAR(200) NOT NULL DEFAULT '' COMMENT '出租出借期限 / 截止期限',
   `rent_income` DECIMAL(20,2) NULL COMMENT '出租收益（元）',
   `leased_in`   VARCHAR(16)  NOT NULL DEFAULT '' COMMENT '是否租入借入',
-  `lease_term`  VARCHAR(200) NOT NULL DEFAULT '' COMMENT '租入借入期限',
+  `lease_party` VARCHAR(200) NOT NULL DEFAULT '' COMMENT '租入借入单位（个人）',
+  `lease_term`  VARCHAR(200) NOT NULL DEFAULT '' COMMENT '租入借入期限 / 截止期限',
   `lease_rent`  DECIMAL(20,2) NULL COMMENT '租入租金（元）',
   `historical_issue` VARCHAR(8) NOT NULL DEFAULT '' COMMENT '是否历史遗留问题（是/否）',
+  `mixed_use`   VARCHAR(16) NOT NULL DEFAULT '' COMMENT '是否混合使用（是/否）',
   `remark`      TEXT COMMENT '备注',
 
   -- 地图标注
@@ -205,7 +211,7 @@ CREATE TABLE IF NOT EXISTS `seq` (
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='业务主键序列';
 
 INSERT IGNORE INTO `seq` (`kind`, `val`) VALUES
-  ('asset', 0), ('user', 0), ('log', 0), ('unit', 0), ('image', 0);
+  ('asset', 0), ('user', 0), ('log', 0), ('unit', 0), ('image', 0), ('change', 0), ('changefile', 0);
 
 -- ---------------------------------------------------------------------------
 -- 结构版本（便于后续升级脚本判断）
@@ -217,3 +223,44 @@ CREATE TABLE IF NOT EXISTS `schema_meta` (
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 INSERT IGNORE INTO `schema_meta` (`k`, `v`) VALUES ('schema_version', '1');
+
+-- ---------------------------------------------------------------------------
+-- 资产变更审批：下级单位提交删除 / 四项关键字段变更申请，并上传要件材料。
+-- 与 server/lib/approval.js 的 DDL 保持一致；服务启动时也会幂等建表，
+-- 老库通过增量包升级只覆盖文件 + 重启即可使用。
+-- ---------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS `change_requests` (
+  `id` VARCHAR(64) NOT NULL,
+  `asset_id` VARCHAR(64) NOT NULL,
+  `unit` VARCHAR(255) NOT NULL DEFAULT '',
+  `asset_no` VARCHAR(128) NOT NULL DEFAULT '',
+  `asset_name` VARCHAR(255) NOT NULL DEFAULT '',
+  `action` VARCHAR(16) NOT NULL COMMENT 'update=修改, delete=删除',
+  `changes` LONGTEXT NULL COMMENT 'JSON:[{key,label,from,to}]',
+  `note` VARCHAR(1000) NOT NULL DEFAULT '' COMMENT '变更说明',
+  `status` VARCHAR(16) NOT NULL DEFAULT 'pending',
+  `applicant_id` VARCHAR(64) NOT NULL DEFAULT '',
+  `applicant` VARCHAR(128) NOT NULL DEFAULT '',
+  `approver_id` VARCHAR(64) NOT NULL DEFAULT '',
+  `approver` VARCHAR(128) NOT NULL DEFAULT '',
+  `reason` VARCHAR(1000) NOT NULL DEFAULT '' COMMENT '拒绝理由',
+  `created_at` DATETIME NULL,
+  `decided_at` DATETIME NULL,
+  PRIMARY KEY (`id`),
+  KEY `idx_cr_status` (`status`),
+  KEY `idx_cr_asset` (`asset_id`),
+  KEY `idx_cr_unit` (`unit`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='资产变更审批申请';
+
+CREATE TABLE IF NOT EXISTS `change_request_files` (
+  `id` VARCHAR(64) NOT NULL,
+  `request_id` VARCHAR(64) NOT NULL,
+  `kind` VARCHAR(64) NOT NULL DEFAULT '其他材料',
+  `name` VARCHAR(255) NOT NULL DEFAULT '',
+  `file` VARCHAR(128) NOT NULL DEFAULT '',
+  `mime` VARCHAR(128) NOT NULL DEFAULT '',
+  `size` BIGINT NOT NULL DEFAULT 0,
+  `created_at` DATETIME NULL,
+  PRIMARY KEY (`id`),
+  KEY `idx_crf_req` (`request_id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='资产变更审批要件';

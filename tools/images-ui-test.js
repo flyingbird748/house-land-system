@@ -1,7 +1,7 @@
 'use strict';
 /**
  * 房产图片 UI 测试（真实 Chrome + 地图桩件）
- *   · 资产编辑界面：图片墙上架 / 改标签 / 查看大图 / 删除，满 3 张不再给出上传入口
+ *   · 资产编辑界面：图片墙上架 / 改标签 / 查看大图 / 删除，满 9 张不再给出上传入口
  *   · 只读详情：图片以缩略图墙呈现且没有删除按钮
  *   · 房产预览：悬停点位的简要信息浮卡带缩略图（≤3 张、能真正加载出来）
  *
@@ -97,7 +97,7 @@ const closeTop = async (page) => {
       await page.waitForSelector('.mask .img-box', { timeout: 8000 });
       const txt = await page.textContent('.mask .img-box');
       ok(/房产图片/.test(txt), '未显示图片区标题');
-      ok(/最多 3 张/.test(txt) && /2MB/.test(txt), '未说明数量与大小限制：' + txt.slice(0, 90));
+      ok(/最多 9 张/.test(txt) && /2MB/.test(txt), '未说明数量与大小限制：' + txt.slice(0, 90));
     });
 
     await step('上传第 1 张（PNG，标签自动落到「正面」）', async () => {
@@ -110,7 +110,7 @@ const closeTop = async (page) => {
       ok(/\/images\/[^/]+\/raw\?token=/.test(src), '缩略图地址不是带令牌的直链：' + src);
     });
 
-    await step('再上传 2 张后进位到「侧面 / 室内」，且不再出现上传入口', async () => {
+    await step('再上传 2 张后进位到「侧面 / 室内」', async () => {
       await page.click('.mask .img-add');
       await uploadFile(page, '侧面.png', PNG_1PX, 'image/png');
       await page.waitForFunction(() => document.querySelectorAll('.mask .img-cell').length >= 2, null, { timeout: 15000 });
@@ -118,9 +118,18 @@ const closeTop = async (page) => {
       await uploadFile(page, '室内.png', PNG_1PX, 'image/png');
       await page.waitForFunction(() => document.querySelectorAll('.mask .img-cell').length >= 3, null, { timeout: 15000 });
       const labels = await page.$$eval('.mask .img-cell .img-label', (els) => els.map((e) => e.value));
-      ok(labels.join(',') === '正面,侧面,室内', '标签递推不正确：' + labels.join(','));
-      ok(await page.$('.mask .img-add') === null, '满 3 张后仍显示上传入口');
-      ok(/3 \/ 3/.test(await page.textContent('.mask .img-box')), '计数未到 3 / 3');
+      ok(labels.slice(0, 3).join(',') === '正面,侧面,室内', '标签递推不正确：' + labels.join(','));
+      ok(/3 \/ 9/.test(await page.textContent('.mask .img-box')), '计数未到 3 / 9');
+    });
+
+    await step('继续上传到 9 张后不再出现上传入口', async () => {
+      for (let i = 4; i <= 9; i++) {
+        await page.click('.mask .img-add');
+        await uploadFile(page, '图片' + i + '.png', PNG_1PX, 'image/png');
+        await page.waitForFunction((n) => document.querySelectorAll('.mask .img-cell').length >= n, i, { timeout: 15000 });
+      }
+      ok(await page.$('.mask .img-add') === null, '满 9 张后仍显示上传入口');
+      ok(/9 \/ 9/.test(await page.textContent('.mask .img-box')), '计数未到 9 / 9');
     });
 
     await page.screenshot({ path: path.join(SHOT, 'images-form.png') });
@@ -153,15 +162,15 @@ const closeTop = async (page) => {
         const btns = [...dlg.querySelectorAll('.dlg-f .btn')];
         (btns.find((b) => b.textContent.trim() === '确定') || btns[0]).click();
       });
-      await page.waitForFunction(() => document.querySelectorAll('.mask .img-cell').length === 2, null, { timeout: 12000 });
+      await page.waitForFunction(() => document.querySelectorAll('.mask .img-cell').length === 8, null, { timeout: 12000 });
       ok(await page.$('.mask .img-add') !== null, '删除后未恢复上传入口');
-      ok(/2 \/ 3/.test(await page.textContent('.mask .img-box')), '计数未回到 2 / 3');
+      ok(/8 \/ 9/.test(await page.textContent('.mask .img-box')), '计数未回到 8 / 9');
     });
 
     await step('补回一张，满足后续浮卡测试需要', async () => {
       await page.click('.mask .img-add');
       await uploadFile(page, '补充.png', PNG_1PX, 'image/png');
-      await page.waitForFunction(() => document.querySelectorAll('.mask .img-cell').length === 3, null, { timeout: 15000 });
+      await page.waitForFunction(() => document.querySelectorAll('.mask .img-cell').length === 9, null, { timeout: 15000 });
     });
 
     await closeTop(page);

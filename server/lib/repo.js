@@ -28,15 +28,16 @@ function orgLib() {
 /** assets 表全部列（snake_case），写入时按此白名单取值 */
 const ASSET_COLUMNS = [
   'id', 'unit_id', 'created_at', 'updated_at', 'created_by', 'updated_by',
-  'row_no', 'unit', 'name', 'sys_name', 'use_unit', 'use_status', 'asset_no',
+  'row_no', 'unit', 'name', 'sys_name', 'use_unit', 'use_status', 'use_status_detail', 'asset_no',
   'category', 'purpose', 'structure', 'location',
   'has_title', 'title_type', 'title_no', 'multi_share_title', 'multi_share_title_no',
   'split_title', 'split_title_no',
   'area', 'office_area', 'per_capita_area', 'actual_staff', 'approved_staff', 'temp_staff',
   'original_value', 'use_date', 'acquire_date', 'age', 'overhauled', 'overhaul_date', 'overhaul_amount',
-  'idle_long', 'idle_stage', 'rented_out', 'rent_term', 'rent_income',
-  'leased_in', 'lease_term', 'lease_rent',
-  'historical_issue', 'remark',
+  'idle_long', 'idle_long_start', 'idle_stage', 'idle_stage_start',
+  'rented_out', 'rent_party', 'rent_term', 'rent_income',
+  'leased_in', 'lease_party', 'lease_term', 'lease_rent',
+  'historical_issue', 'mixed_use', 'remark',
   'lng', 'lat', 'polygon', 'geo_address', 'geo_at', 'geo_by',
 ];
 
@@ -44,11 +45,23 @@ const UNIT_COLUMNS = ['id', 'name', 'short_name', 'code', 'parent', 'sort', 'cre
 const USER_COLUMNS = ['id', 'username', 'name', 'role', 'unit', 'unit_id', 'salt', 'hash', 'disabled', 'created_at', 'last_login_at'];
 const IMAGE_COLUMNS = ['id', 'asset_id', 'name', 'label', 'file', 'mime', 'size', 'w', 'h', 'uploaded_at', 'uploaded_by'];
 const LOG_COLUMNS = ['id', 'ts', 'user', 'username', 'unit', 'action', 'target', 'detail'];
+const CHANGE_REQUEST_COLUMNS = [
+  'id', 'asset_id', 'unit', 'asset_no', 'asset_name', 'action', 'changes', 'note', 'status',
+  'applicant_id', 'applicant', 'approver_id', 'approver', 'reason', 'created_at', 'decided_at',
+];
+const CHANGE_FILE_COLUMNS = ['id', 'request_id', 'kind', 'name', 'file', 'mime', 'size', 'created_at'];
+
+/**
+ * 房龄动态口径（SQL 侧）：有取得日期就按当前日期算满整年房龄，与 time.ageFromDate 一致；
+ * 取得日期为空时回退到存储的 age 列；未来日期用 GREATEST 归 0。
+ * 列表/详情由 mysql.camelizeRow 用同一函数覆盖；这里负责筛选、排序、看板聚合，两处口径必须一致。
+ */
+const AGE_EXPR = 'GREATEST(COALESCE(TIMESTAMPDIFF(YEAR, `acquire_date`, CURDATE()), `age`), 0)';
 
 /** 排序字段白名单：业务字段 -> 数据库列 */
 const SORT_COLUMNS = {
   name: 'name', rowNo: 'row_no', area: 'area', officeArea: 'office_area',
-  originalValue: 'original_value', age: 'age', category: 'category',
+  originalValue: 'original_value', age: AGE_EXPR, category: 'category',
   useStatus: 'use_status', unit: 'unit', updatedAt: 'updated_at',
   createdAt: 'created_at', actualStaff: 'actual_staff', sortNo: 'sort_no',
 };
@@ -65,14 +78,31 @@ function nowSql() {
   return time.nowSql();
 }
 
+/**
+ * 写入前把「房龄」按「取得日期」重算一遍，让数据库里存的 age 也是正确值
+ * （备份导出、直接查库、旧代码读 age 列都对得上）。
+ * 读取时 mysql.camelizeRow 仍会按当天再算一次，跨年自动更新，两处不冲突。
+ * 规则：仅当本次写入带了可解析的 acquireDate 才覆盖；没带（如只改别的字段）或
+ * acquireDate 为空则保留原值兜底，避免误清历史房龄。
+ */
+function fillAutoAge(a) {
+  if (!a || typeof a !== 'object') return a;
+  if (Object.prototype.hasOwnProperty.call(a, 'acquireDate')) {
+    const auto = time.ageFromDate(a.acquireDate);
+    if (auto !== null) a.age = auto;
+  }
+  return a;
+}
+
 /** 把可见单位名集合转成 SQL 条件；null 表示不限制 */
 function scopeClause(names, alias) {
   const a = alias ? `\`${alias}\`.` : '';
   if (!names) return { sql: '', params: [] };
-  if (Array.isArray(names) && names.length === 0) {
-    return { sql: ' AND 1 = 0', params: [] }; // 未绑定单位的非管理员：看不见任何数据
-  }
+  // 先展开再判空：unitScope 可能是 Set（org.visibleUnitNames）也可能是 Array，
+  // 只判断 Array.length 会让空 Set 拼出 `IN ()` —— MySQL/MariaDB 都报语法错
+  // （实测：单位表为空且服务未重启时 /api/options 直接 500）。
   const list = [...names];
+  if (!list.length) return { sql: ' AND 1 = 0', params: [] }; // 未绑定单位的非管理员：看不见任何数据
   return { sql: ` AND ${a}\`unit\` IN (${list.map(() => '?').join(',')})`, params: list };
 }
 
@@ -85,13 +115,14 @@ function buildWhere(q, unitScope) {
   const where = [];
   const params = [];
 
-  // 可见范围
+  // 可见范围。同样先展开再判空，避免空集合拼出 `IN ()`
   if (unitScope) {
-    if (unitScope.size === 0) {
+    const list = [...unitScope];
+    if (!list.length) {
       where.push('1 = 0');
     } else {
-      where.push(`\`unit\` IN (${[...unitScope].map(() => '?').join(',')})`);
-      params.push(...unitScope);
+      where.push(`\`unit\` IN (${list.map(() => '?').join(',')})`);
+      params.push(...list);
     }
   }
 
@@ -121,6 +152,8 @@ function buildWhere(q, unitScope) {
   eq('useStatus', 'use_status');
   eq('hasTitle', 'has_title');
   eq('purpose', 'purpose');
+  eq('historicalIssue', 'historical_issue');
+  eq('mixedUse', 'mixed_use');
 
   // 单位过滤：默认「本单位 + 全部下级」汇总（点选上级单位时自动带上所有下级）；
   // unitMode=exact 时只匹配本单位自身（供需要精确口径的场合使用）。
@@ -141,13 +174,29 @@ function buildWhere(q, unitScope) {
     }
   }
 
-  const marked = q.get('marked');
-  if (marked === 'yes') where.push('(`lng` IS NOT NULL AND `lat` IS NOT NULL)');
-  if (marked === 'no') where.push('(`lng` IS NULL OR `lat` IS NULL)');
+  // 地图标注：支持单选 yes/no，也支持逗号多选 yes,no（台账筛选同一字段可复选）
+  const markedVals = inList('marked') || [];
+  if (markedVals.length) {
+    const parts = [];
+    if (markedVals.indexOf('yes') >= 0) parts.push('(`lng` IS NOT NULL AND `lat` IS NOT NULL)');
+    if (markedVals.indexOf('no') >= 0) parts.push('(`lng` IS NULL OR `lat` IS NULL)');
+    if (parts.length) where.push('(' + parts.join(' OR ') + ')');
+  }
 
-  if (q.get('idle') === 'yes') where.push("(`idle_long` = '是' OR `idle_stage` = '是')");
-  if (q.get('rented') === 'yes') where.push("(`rented_out` IN ('是','出租','出借'))");
-  if (q.get('leased') === 'yes') where.push("(`leased_in` IN ('是','租入','借入'))");
+  // 落图筛选：按 images 表是否已有该资产的图片记录判定（不检查磁盘文件是否还在）。
+  const photoVals = inList('photo') || [];
+  if (photoVals.length) {
+    const parts = [];
+    if (photoVals.indexOf('yes') >= 0) parts.push('EXISTS (SELECT 1 FROM `images` WHERE `asset_id` = `assets`.`id`)');
+    if (photoVals.indexOf('no') >= 0) parts.push('NOT EXISTS (SELECT 1 FROM `images` WHERE `asset_id` = `assets`.`id`)');
+    if (parts.length) where.push('(' + parts.join(' OR ') + ')');
+  }
+
+  if (q.get('idle') === 'yes') where.push("(`use_status` = '闲置')");
+  if (q.get('rented') === 'yes') where.push("(`use_status` IN ('出租', '出借'))");
+  // 租入/借入统一按「当前使用状态」判定（与导入模板的选项一致）；
+  // 老台账里 use_status 留空、只填了「是否租入借入」的仍用旧字段兜底，避免历史数据筛选不到。
+  if (q.get('leased') === 'yes') where.push("(`use_status` IN ('租入', '借入') OR `leased_in` IN ('是','租入','借入'))");
   if (q.get('overhauled') === 'yes') where.push("`overhauled` = '是'");
 
   // 数值区间
@@ -157,25 +206,117 @@ function buildWhere(q, unitScope) {
     const n = Number(raw);
     return Number.isFinite(n) ? n : null;
   };
-  const range = (minKey, maxKey, column) => {
+  const range = (minKey, maxKey, column, expr) => {
     const min = numParam(minKey);
     const max = numParam(maxKey);
-    if (min !== null) { where.push(`\`${column}\` >= ?`); params.push(min); }
-    if (max !== null) { where.push(`\`${column}\` <= ?`); params.push(max); }
+    const ref = expr ? column : `\`${column}\``;
+    if (min !== null) { where.push(`${ref} >= ?`); params.push(min); }
+    if (max !== null) { where.push(`${ref} <= ?`); params.push(max); }
   };
   range('areaMin', 'areaMax', 'area');
   range('valMin', 'valMax', 'original_value');
-  range('ageMin', 'ageMax', 'age');
+  range('ageMin', 'ageMax', AGE_EXPR, true);
+
+  // 自定义筛选：af=<JSON>，与上面的常规条件按 AND 组合
+  const af = buildAdvancedFilter(q.get('af'));
+  if (af.sql) { where.push(af.sql); params.push(...af.params); }
 
   return { sql: where.length ? ' WHERE ' + where.join(' AND ') : '', params };
 }
 
-function buildOrder(q) {
+/**
+ * 自定义筛选（高级筛选）解析器。
+ *
+ * 入参 JSON：{ rules: [ { field:'camelKey', op:'eq|ne|contains|...', value:'..', join:'AND|OR' }, ... ] }
+ *  - field 必须是 schema.FIELDS 里的 key，且映射到真实 DB 列（白名单），否则忽略该条；
+ *  - op 走运算符白名单，值一律用占位符 ?，字段名只从映射表取后加反引号 —— 杜绝注入；
+ *  - join 是该规则与「上一条」的关系（AND/OR，默认 AND），可实现 A AND B OR C 组合；
+ *  - 文本字段的 contains/notcontains 用 LIKE（% 包住，值仍走占位符）；
+ *  - 数值字段的 gt/lt 等强制 Number，非法值忽略该条；
+ *  - 最多 30 条规则，防止超长 URL / 构造超复杂查询。
+ *
+ * @param {string|null} raw
+ * @returns {{sql:string, params:any[]}}
+ */
+function buildAdvancedFilter(raw) {
+  const empty = { sql: '', params: [] };
+  if (!raw) return empty;
+  let data;
+  try { data = JSON.parse(String(raw)); } catch (e) { return empty; }
+  const rules = data && Array.isArray(data.rules) ? data.rules : [];
+  if (!rules.length || rules.length > 30) return empty;
+
+  const OPS = {
+    eq: (c) => `${c} = ?`,
+    ne: (c) => `${c} <> ?`,
+    contains: (c) => `${c} LIKE ?`,
+    notcontains: (c) => `${c} NOT LIKE ?`,
+    gt: (c) => `${c} > ?`,
+    gte: (c) => `${c} >= ?`,
+    lt: (c) => `${c} < ?`,
+    lte: (c) => `${c} <= ?`,
+    isempty: (c) => `(${c} IS NULL OR ${c} = '')`,
+    notempty: (c) => `(${c} IS NOT NULL AND ${c} <> '')`,
+  };
+  const NUMERIC_OPS = { gt: 1, gte: 1, lt: 1, lte: 1 };
+  const NO_VALUE = { isempty: 1, notempty: 1 };
+
+  const parts = [];
+  const params = [];
+  for (const r of rules) {
+    if (!r || typeof r !== 'object') continue;
+    const f = schema.FIELD_MAP && schema.FIELD_MAP.get(String(r.field || ''));
+    if (!f) continue;                    // 字段不在白名单：忽略
+    const col = db.snake ? db.snake(String(r.field)) : String(r.field).replace(/[A-Z]/g, (m) => '_' + m.toLowerCase());
+    // 只允许真实列：用 ASSET_COLUMNS 白名单校验（age 用表达式）
+    const op = String(r.op || 'eq');
+    const fn = OPS[op];
+    if (!fn) continue;                   // 运算符不在白名单：忽略
+    let ref;
+    if (String(r.field) === 'age') ref = AGE_EXPR;
+    else if (ASSET_COLUMNS.indexOf(col) >= 0) ref = '`' + col + '`';
+    else continue;                       // 非 assets 列：忽略
+
+    let expr = fn(ref);
+    if (NO_VALUE[op]) {
+      // 无需值
+    } else if (op === 'contains' || op === 'notcontains') {
+      params.push('%' + String(r.value == null ? '' : r.value) + '%');
+    } else if (NUMERIC_OPS[op] || (f.type === 'number')) {
+      const n = Number(r.value);
+      if (!Number.isFinite(n)) continue; // 数值条件非法值：忽略
+      params.push(n);
+    } else {
+      if (r.value == null || r.value === '') continue;
+      params.push(String(r.value));
+    }
+
+    if (!parts.length) {
+      parts.push(expr);
+    } else {
+      const join = String(r.join || 'AND').toUpperCase() === 'OR' ? 'OR' : 'AND';
+      parts.push(join + ' ' + expr);
+    }
+  }
+  if (!parts.length) return empty;
+  return { sql: '(' + parts.join(' ') + ')', params };
+}
+
+/**
+ * 排序。opts.pinPending=true 时把「有待审批变更申请」的资产置于最前，
+ * 其余记录仍按原排序规则；分页前生效，因此待审批项一定出现在第一页。
+ */
+function buildOrder(q, opts) {
+  const pin = (opts && opts.pinPending)
+    ? "(EXISTS (SELECT 1 FROM `change_requests` `cr` WHERE `cr`.`asset_id` = `assets`.`id` AND `cr`.`status` = 'pending')) DESC, "
+    : '';
   const key = q.get('sort');
   const col = SORT_COLUMNS[key];
-  if (!col) return ' ORDER BY `sort_no` ASC';
+  if (!col) return ` ORDER BY ${pin}\`sort_no\` ASC`;
   const dir = q.get('order') === 'asc' ? 'ASC' : 'DESC';
-  return ` ORDER BY \`${col}\` ${dir}, \`sort_no\` ASC`;
+  // 房龄是可执行表达式（含括号/函数），不能像普通列名那样加反引号
+  const ref = /[()]/.test(col) ? col : `\`${col}\``;
+  return ` ORDER BY ${pin}${ref} ${dir}, \`sort_no\` ASC`;
 }
 
 /* ------------------------------ 单位 ------------------------------ */
@@ -333,11 +474,15 @@ const assets = {
     const rows = await db.query('SELECT * FROM `assets` WHERE `id` = ?', [id]);
     return rows[0] || null;
   },
-  async existsAssetNo(assetNo, excludeId) {
-    const sql = excludeId
-      ? 'SELECT COUNT(*) c FROM `assets` WHERE `asset_no` = ? AND `id` <> ?'
-      : 'SELECT COUNT(*) c FROM `assets` WHERE `asset_no` = ?';
-    const params = excludeId ? [assetNo, excludeId] : [assetNo];
+  /**
+   * 资产编号在「指定单位」内是否已存在（不同单位允许相同编号）。
+   * unit 传 null / undefined 时退化为全局查询，仅用于兼容旧调用。
+   */
+  async existsAssetNo(assetNo, excludeId, unit) {
+    let sql = 'SELECT COUNT(*) c FROM `assets` WHERE `asset_no` = ?';
+    const params = [assetNo];
+    if (unit !== undefined && unit !== null) { sql += ' AND `unit` = ?'; params.push(String(unit)); }
+    if (excludeId) { sql += ' AND `id` <> ?'; params.push(excludeId); }
     return (await db.scalar(sql, params, 'c')) > 0;
   },
   async count() {
@@ -367,7 +512,7 @@ const assets = {
     }
 
     const rows = await db.query(
-      `SELECT * FROM \`assets\`${w.sql}${buildOrder(q)}${limitSql}`,
+      `SELECT * FROM \`assets\`${w.sql}${buildOrder(q, { pinPending: true })}${limitSql}`,
       [...w.params, ...limitParams]
     );
     return { total: Number(total) || 0, rows, page, pageSize: all ? Number(total) || 0 : pageSize };
@@ -396,6 +541,7 @@ const assets = {
   },
 
   async create(a) {
+    fillAutoAge(a);
     const row = db.pickColumns(a, ASSET_COLUMNS, { table: 'assets' });
     row.created_at = row.created_at ? String(row.created_at).slice(0, 19).replace('T', ' ') : nowSql();
     row.updated_at = row.updated_at ? String(row.updated_at).slice(0, 19).replace('T', ' ') : row.created_at;
@@ -408,6 +554,7 @@ const assets = {
   },
 
   async update(id, patch) {
+    fillAutoAge(patch);
     const row = db.pickColumns(patch, ASSET_COLUMNS.filter((c) => c !== 'id' && c !== 'sort_no'), { table: 'assets' });
     const cols = Object.keys(row);
     if (!cols.length) return 0;
@@ -447,7 +594,7 @@ const assets = {
     return r.affectedRows;
   },
 
-  /** 按资产编号取一批（导入 upsert 用） */
+  /** 按资产编号取一批（导入 upsert 用）；同编号可能分属多个单位，调用方须按「单位+编号」区分 */
   async byAssetNos(nos) {
     if (!nos || !nos.length) return [];
     return db.query(
@@ -468,18 +615,18 @@ const assets = {
          COALESCE(SUM(\`actual_staff\`), 0) total_staff,
          COALESCE(SUM(\`rent_income\`), 0) rent_income,
          COALESCE(SUM(\`lease_rent\`), 0) lease_rent,
-         SUM(CASE WHEN \`has_title\` IN ('有产权', '是') THEN 1 ELSE 0 END) titled,
-         SUM(CASE WHEN \`has_title\` IN ('无产权', '否') THEN 1 ELSE 0 END) untitled,
-         SUM(CASE WHEN \`idle_long\` = '是' OR \`idle_stage\` = '是' THEN 1 ELSE 0 END) idle_count,
-         SUM(CASE WHEN \`rented_out\` IN ('是','出租','出借') THEN 1 ELSE 0 END) rent_count,
-         SUM(CASE WHEN \`leased_in\` IN ('是','租入','借入') THEN 1 ELSE 0 END) lease_count,
+         SUM(CASE WHEN \`has_title\` IN ('有产权', '是', '有') THEN 1 ELSE 0 END) titled,
+         SUM(CASE WHEN \`has_title\` IN ('无产权', '否', '无') THEN 1 ELSE 0 END) untitled,
+         SUM(CASE WHEN \`use_status\` = '闲置' THEN 1 ELSE 0 END) idle_count,
+         SUM(CASE WHEN \`use_status\` IN ('出租', '出借') THEN 1 ELSE 0 END) rent_count,
+         SUM(CASE WHEN \`use_status\` IN ('租入', '借入') OR \`leased_in\` IN ('是','租入','借入') THEN 1 ELSE 0 END) lease_count,
          SUM(CASE WHEN \`overhauled\` = '是' THEN 1 ELSE 0 END) overhauled,
          SUM(CASE WHEN \`lng\` IS NOT NULL AND \`lat\` IS NOT NULL THEN 1 ELSE 0 END) geo_marked,
-         SUM(CASE WHEN \`age\` >= 0 AND \`age\` <= 5 THEN 1 ELSE 0 END) age_0_5,
-         SUM(CASE WHEN \`age\` >= 6 AND \`age\` <= 10 THEN 1 ELSE 0 END) age_6_10,
-         SUM(CASE WHEN \`age\` >= 11 AND \`age\` <= 20 THEN 1 ELSE 0 END) age_11_20,
-         SUM(CASE WHEN \`age\` >= 21 AND \`age\` <= 30 THEN 1 ELSE 0 END) age_21_30,
-         SUM(CASE WHEN \`age\` >= 31 THEN 1 ELSE 0 END) age_31_plus
+         SUM(CASE WHEN ${AGE_EXPR} >= 0 AND ${AGE_EXPR} <= 5 THEN 1 ELSE 0 END) age_0_5,
+         SUM(CASE WHEN ${AGE_EXPR} >= 6 AND ${AGE_EXPR} <= 10 THEN 1 ELSE 0 END) age_6_10,
+         SUM(CASE WHEN ${AGE_EXPR} >= 11 AND ${AGE_EXPR} <= 20 THEN 1 ELSE 0 END) age_11_20,
+         SUM(CASE WHEN ${AGE_EXPR} >= 21 AND ${AGE_EXPR} <= 30 THEN 1 ELSE 0 END) age_21_30,
+         SUM(CASE WHEN ${AGE_EXPR} >= 31 THEN 1 ELSE 0 END) age_31_plus
        FROM \`assets\`${w.sql}`,
       w.params
     );
@@ -537,6 +684,43 @@ const assets = {
   },
 
   /** 取某字段的全部取值（枚举选项里的「数据中已出现的值」） */
+  /**
+   * 台账筛选下拉的实时候选值：只取「台账里真实出现过」的值。
+   * 按当前可见范围 + 左侧单位树选择过滤；不按其它筛选条件联动，
+   * 避免选了某个分类后其它下拉的选项互相收缩、找不到想切的值。
+   */
+  async filterOptions(q, unitScope) {
+    const sub = new URLSearchParams();
+    const unitVals = q.get('unit');
+    if (unitVals) sub.set('unit', unitVals);
+    const w = buildWhere(sub, unitScope);
+    const fields = [
+      ['category', 'category'], ['useStatus', 'use_status'], ['hasTitle', 'has_title'],
+      ['historicalIssue', 'historical_issue'], ['mixedUse', 'mixed_use'], ['unit', 'unit'],
+    ];
+    const treeOrder = orgLib().treeRows(null).map((u) => u.name);
+    const out = {};
+    for (const [key, col] of fields) {
+      const glue = w.sql ? ' AND ' : ' WHERE ';
+      const rows = await db.queryRaw(
+        `SELECT TRIM(\`${col}\`) v, COUNT(*) n FROM \`assets\`${w.sql}${glue}TRIM(\`${col}\`) <> '' GROUP BY v ORDER BY n DESC, v ASC`,
+        w.params
+      );
+      // 枚举字段按业务顺序（是/否等）优先，其余按出现频次；单位按单位树顺序
+      const order = key === 'unit' ? treeOrder : (((schema.FIELD_MAP.get(key) || {}).options) || []);
+      const vals = rows.map((r) => ({ v: String(r.v), n: Number(r.n) || 0 }));
+      vals.sort((a, b) => {
+        const ia = order.indexOf(a.v); const ib = order.indexOf(b.v);
+        if (ia >= 0 && ib >= 0) return ia - ib;
+        if (ia >= 0) return -1;
+        if (ib >= 0) return 1;
+        return b.n - a.n || a.v.localeCompare(b.v, 'zh-CN');
+      });
+      out[key] = vals.map((x) => x.v);
+    }
+    return out;
+  },
+
   async distinct(field, unitScope) {
     const col = db.snake(field);
     const s = scopeClause(unitScope);
@@ -557,11 +741,11 @@ const assets = {
     );
   },
 
-  /** 区县分布：地址里正则提取区县，只能在 JS 里做，故只取 location 一列 */
+  /** 区域分布：取经纬度 + 面积，由 server/lib/district.js 按本地边界判定区县 */
   async districtRows(q, unitScope) {
     const w = buildWhere(q, unitScope);
     return db.queryRaw(
-      `SELECT \`location\`, \`name\`, \`area\` FROM \`assets\`${w.sql}`,
+      `SELECT \`location\`, \`name\`, \`area\`, \`lng\`, \`lat\` FROM \`assets\`${w.sql}`,
       w.params
     );
   },
@@ -640,11 +824,12 @@ const logs = {
   async list(limit, unitNames) {
     const n = Math.min(2000, Math.max(1, Number(limit) || 200));
     if (unitNames) {
-      if (unitNames.length === 0) return [];
+      const list = [...unitNames]; // Set / Array 统一展开，空集合不能拼 IN ()
+      if (!list.length) return [];
       return db.query(
-        `SELECT * FROM \`logs\` WHERE \`unit\` IN (${unitNames.map(() => '?').join(',')})
+        `SELECT * FROM \`logs\` WHERE \`unit\` IN (${list.map(() => '?').join(',')})
          ORDER BY \`ts\` DESC, \`id\` DESC LIMIT ?`,
-        [...unitNames, n]
+        [...list, n]
       );
     }
     return db.query('SELECT * FROM `logs` ORDER BY `ts` DESC, `id` DESC LIMIT ?', [n]);
@@ -684,20 +869,140 @@ const settings = {
   },
 };
 
+/* ------------------------------ 资产变更审批 ------------------------------ */
+
+const changeRequests = {
+  async byId(id) {
+    const rows = await db.query('SELECT * FROM `change_requests` WHERE `id` = ?', [id]);
+    return rows[0] || null;
+  },
+  async pendingByAsset(assetId) {
+    return db.query(
+      "SELECT * FROM `change_requests` WHERE `asset_id` = ? AND `status` = 'pending' ORDER BY `created_at` DESC",
+      [assetId]
+    );
+  },
+  async pendingByAssets(ids) {
+    const list = [...new Set((ids || []).filter(Boolean).map(String))];
+    if (!list.length) return [];
+    return db.query(
+      `SELECT * FROM \`change_requests\` WHERE \`asset_id\` IN (${list.map(() => '?').join(',')}) AND \`status\` = 'pending'`,
+      list
+    );
+  },
+  /** 待审批优先；units=null 不限制，[] 表示可见范围为空 */
+  async list(units, status, limit) {
+    if (Array.isArray(units) && !units.length) return [];
+    const where = [];
+    const params = [];
+    if (units) {
+      where.push(`\`unit\` IN (${units.map(() => '?').join(',')})`);
+      params.push(...units);
+    }
+    if (status) { where.push('`status` = ?'); params.push(status); }
+    const n = Number(limit);
+    const lim = Number.isFinite(n) && n > 0 ? Math.min(1000, Math.floor(n)) : 400;
+    return db.query(
+      `SELECT * FROM \`change_requests\`${where.length ? ' WHERE ' + where.join(' AND ') : ''}`
+      + ` ORDER BY (\`status\` = 'pending') DESC, \`created_at\` DESC LIMIT ${lim}`,
+      params
+    );
+  },
+  async counts(units) {
+    if (Array.isArray(units) && !units.length) return { pending: 0, approved: 0, rejected: 0 };
+    const where = [];
+    const params = [];
+    if (units) {
+      where.push(`\`unit\` IN (${units.map(() => '?').join(',')})`);
+      params.push(...units);
+    }
+    const rows = await db.query(
+      `SELECT \`status\`, COUNT(*) c FROM \`change_requests\`${where.length ? ' WHERE ' + where.join(' AND ') : ''} GROUP BY \`status\``,
+      params
+    );
+    const out = { pending: 0, approved: 0, rejected: 0 };
+    rows.forEach((r) => { out[r.status] = Number(r.c) || 0; });
+    return out;
+  },
+  async create(r) {
+    const row = db.pickColumns(r, CHANGE_REQUEST_COLUMNS, { table: 'change_requests' });
+    const cols = Object.keys(row);
+    await db.exec(
+      `INSERT INTO \`change_requests\` (${cols.map((c) => '`' + c + '`').join(',')}) VALUES (${cols.map(() => '?').join(',')})`,
+      cols.map((c) => row[c])
+    );
+    return r;
+  },
+  async decide(id, patch) {
+    const row = db.pickColumns(patch, CHANGE_REQUEST_COLUMNS.filter((c) => c !== 'id'), { table: 'change_requests' });
+    const cols = Object.keys(row);
+    if (!cols.length) return 0;
+    const r = await db.exec(
+      `UPDATE \`change_requests\` SET ${cols.map((c) => '`' + c + '` = ?').join(',')} WHERE \`id\` = ?`,
+      [...cols.map((c) => row[c]), id]
+    );
+    return r.affectedRows;
+  },
+};
+
+const changeFiles = {
+  async ofRequest(requestId) {
+    return db.query('SELECT * FROM `change_request_files` WHERE `request_id` = ? ORDER BY `created_at` ASC', [requestId]);
+  },
+  async ofRequests(ids) {
+    const list = [...new Set((ids || []).filter(Boolean).map(String))];
+    if (!list.length) return {};
+    const rows = await db.query(
+      `SELECT * FROM \`change_request_files\` WHERE \`request_id\` IN (${list.map(() => '?').join(',')}) ORDER BY \`created_at\` ASC`,
+      list
+    );
+    const map = {};
+    rows.forEach((f) => { (map[f.requestId] = map[f.requestId] || []).push(f); });
+    return map;
+  },
+  async byId(requestId, fileId) {
+    const rows = await db.query(
+      'SELECT * FROM `change_request_files` WHERE `request_id` = ? AND `id` = ?',
+      [requestId, fileId]
+    );
+    return rows[0] || null;
+  },
+  async addMany(requestId, files) {
+    for (const f of files) {
+      const row = db.pickColumns(Object.assign({}, f, { requestId }), CHANGE_FILE_COLUMNS, { table: 'change_request_files' });
+      const cols = Object.keys(row);
+      await db.exec(
+        `INSERT INTO \`change_request_files\` (${cols.map((c) => '`' + c + '`').join(',')}) VALUES (${cols.map(() => '?').join(',')})`,
+        cols.map((c) => row[c])
+      );
+    }
+  },
+};
+
 /* ------------------------------ 序列（业务主键） ------------------------------ */
 
 const seq = {
-  /** 取下一个序号：UPDATE + LAST_INSERT_ID，避免锁表 */
+  /**
+   * 取下一个业务主键序号：**单条原子 UPDATE**，直接读该语句回传的 insertId。
+   *
+   * 旧实现的并发缺陷（2026-11-08 用 60 并发压测复现）：
+   *   exec / queryRaw 每次都从连接池取连接，而 LAST_INSERT_ID() 是「连接级」
+   *   变量，第三条 SELECT 常常落在另一条连接上，于是多个请求拿到同一个序号，
+   *   生成相同的 log_/asset_ 主键 → 并发登录 23% 失败、并发新增 48% 失败。
+   * 现在改成 `UPDATE ... LAST_INSERT_ID(val+1)`：MySQL / MariaDB 会在**同一条
+   * 语句**的 OkPacket 里回传 last_insert_id，mysql2 暴露为 insertId，天然原子、
+   * 无需事务（事务版实测会 86% 死锁）、也不会有跨连接问题。
+   * 实测修复后 60 并发登录 / 新增资产 0 错误，60 个 ID 全部唯一。
+   */
   async next(kind) {
     await db.exec('INSERT IGNORE INTO `seq` (`kind`, `val`) VALUES (?, 0)', [kind]);
-    await db.exec('UPDATE `seq` SET `val` = LAST_INSERT_ID(`val` + 1) WHERE `kind` = ?', [kind]);
-    const rows = await db.queryRaw('SELECT LAST_INSERT_ID() v');
-    return Number(rows[0].v) || 1;
+    const r = await db.exec('UPDATE `seq` SET `val` = LAST_INSERT_ID(`val` + 1) WHERE `kind` = ?', [kind]);
+    return Number(r.insertId) || 1;
   },
 };
 
 module.exports = {
-  units, users, assets, images, logs, settings, seq,
-  buildWhere, buildOrder, scopeClause,
+  units, users, assets, images, logs, settings, seq, changeRequests, changeFiles,
+  buildWhere, buildOrder, scopeClause, buildAdvancedFilter,
   ASSET_COLUMNS, SORT_COLUMNS, nowSql,
 };

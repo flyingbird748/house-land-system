@@ -30,6 +30,9 @@ const NAV = [
     { k: 'logs', t: '操作日志', ic: '≡', perm: 'user' },
     { k: 'settings', t: '系统设置', ic: '⚙', sysAdmin: true },
   ] },
+  { g: '帮助与支持', items: [
+    { k: 'help', t: '帮助与感谢', ic: '✦' },
+  ] },
 ];
 
 function navVisible(item) {
@@ -75,6 +78,15 @@ function renderLogin(msg) {
     </div>
   `));
 
+  // 自定义背景由系统管理员在「系统设置」上传；登录页尚未登录，取图接口是公开的。
+  // file:// 预览时保留 CSS 里的内置图，避免 /api/ 绝对路径失效。
+  try {
+    if (location.protocol === 'http:' || location.protocol === 'https:') {
+      const lw = document.querySelector('.login-wrap');
+      if (lw) lw.style.backgroundImage = 'url(' + ((API && API.base) || '') + '/api/login-bg)';
+    }
+  } catch (e) { /* 背景取不到不影响登录 */ }
+
   const u = $('#lg-u'), p = $('#lg-p');
   const submit = async () => {
     const btn = $('#lg-btn');
@@ -116,7 +128,7 @@ function renderApp() {
           </div>
         </div>
         <div class="utree" id="utree"></div>
-        <nav class="nav" id="nav"></nav>
+        <nav class="nav" id="app-nav"></nav>
         <div class="foot">
           <div id="srv">服务 ${esc(API.base || '同源')}</div>
         </div>
@@ -176,7 +188,7 @@ function renderApp() {
 }
 
 function renderNav() {
-  const nav = $('#nav');
+  const nav = $('#app-nav');
   if (!nav) return;
   clear(nav);
   NAV.forEach((grp) => {
@@ -203,6 +215,9 @@ function renderNav() {
 function renderUnitTree() {
   const box = $('#utree');
   if (!box) return;
+  // 折叠 / 单位结构变化必须重建树，但要保住用户当前滚到的位置
+  const oldBody = $('.ut-body', box);
+  const keepScroll = oldBody ? oldBody.scrollTop : 0;
   clear(box);
 
   const arrow = Scope.collapsed ? '▸' : '▾';
@@ -259,6 +274,22 @@ function renderUnitTree() {
     });
   });
 
+  const newBody = $('.ut-body', box);
+  if (newBody && keepScroll) newBody.scrollTop = keepScroll;
+  updateCrumb();
+}
+
+/**
+ * 只更新单位树的选中高亮，绝不重建 DOM。
+ * 点选单位时树的层级、条数、只读标记都不变，整树重绘只会让用户丢掉
+ * 滚动位置与展开状态；这里连同面包屑一起做最轻量的同步。
+ */
+function highlightUnitTree() {
+  const box = $('#utree');
+  if (!box) return;
+  $$('.ut-node', box).forEach((n) => {
+    n.classList.toggle('on', n.dataset.u === Scope.unit);
+  });
   updateCrumb();
 }
 
@@ -280,7 +311,7 @@ function go(pageKey, params) {
   curPageKey = pageKey;
   document.body.classList.remove('nav-open'); // 移动端：切页即收起抽屉
   const page = Pages[pageKey] || Pages.dashboard;
-  $$('#nav a').forEach((a) => a.classList.toggle('on', a.dataset.k === pageKey));
+  $$('#app-nav a').forEach((a) => a.classList.toggle('on', a.dataset.k === pageKey));
   updateCrumb();
   const titleEl = $('#pg-title');
   if (titleEl) titleEl.textContent = page.title;
@@ -309,15 +340,24 @@ function currentPage() {
 let booting = false;
 
 /**
- * 单位切换后：刷新树高亮并重新渲染当前页面（各页面自行读取 Scope.unit）。
+ * 单位切换后：只更新树高亮并重新渲染当前页面（各页面自行读取 Scope.unit），
+ * 不重建单位树 DOM，避免滚动位置 / 展开态 / 焦点丢失；折叠或单位结构
+ * 变化（reason='tree' / 空）仍走 renderUnitTree() 全量重建。
  * 注意：退登 / 重登会调用 Scope.reset() 清空订阅，因此这里以「订阅是否存在」为准，
  * 不能用一个只增不减的标志位判断，否则第二次登录后切换单位页面不再刷新。
  */
 function bindScope() {
   if (Scope._subs.length) return;
-  Scope.onChange(() => {
-    renderUnitTree();
-    if (curPageKey) go(curPageKey);
+  Scope.onChange((reason) => {
+    if (reason === 'unit') {
+      // 点选单位树节点：只刷新右侧显示内容，单位树保持原样（含滚动位置 / 展开态）
+      highlightUnitTree();
+      if (curPageKey) go(curPageKey);
+    } else {
+      // 折叠 / 展开 / 单位结构变化：树本身必须重建
+      renderUnitTree();
+      if (curPageKey) go(curPageKey);
+    }
   });
 }
 
@@ -348,7 +388,7 @@ async function boot() {
 }
 
 on(window, 'hashchange', () => {
-  if (Session.token && $('#nav')) go(currentPage());
+  if (Session.token && $('#app-nav')) go(currentPage());
 });
 
 /* ------------------------------ 用户菜单功能 ------------------------------ */

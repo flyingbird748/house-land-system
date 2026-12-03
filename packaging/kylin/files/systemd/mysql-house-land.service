@@ -1,0 +1,18 @@
+[Unit]
+Description=MySQL 8.0.41 (house-land built-in database)
+After=network.target
+Wants=network.target
+
+[Service]
+Type=simple
+User=hlsmysql
+Group=hlsmysql
+RuntimeDirectory=house-land-mysql
+RuntimeDirectoryMode=0755
+ExecStart=/opt/mysql-8.0.41/bin/mysqld --defaults-file=/etc/house-land/my.cnf
+Restart=on-failure
+RestartSec=3
+LimitNOFILE=65535
+
+[Install]
+WantedBy=multi-user.target

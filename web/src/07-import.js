@@ -36,7 +36,7 @@ Pages.import = {
           <div class="muted" style="margin-top:12px;font-size:12px;line-height:1.8">
             · 模板第 1-4 行为表头（合并单元格），第 5 行序号、第 6 行填表说明，<b>数据请从第 7 行开始</b>；<br>
             · 表头行可以不在第一行，系统会自动寻找字段最多的一行；<br>
-            · 「资产编号」相同的记录会被识别为同一条资产（用于更新而非重复新增）；<br>
+            · <b>同一单位内</b>「资产编号」相同的记录会被识别为同一条资产（用于更新而非重复新增）；不同单位允许相同编号；<br>
             · 首列为「序号 / 行次 / 填表说明 / 合计」等非数据行会自动跳过。
           </div>
         </div>
@@ -244,7 +244,7 @@ Pages.import = {
               <label>导入模式</label>
               <select class="sel" id="im-mode">
                 <option value="upsert">新增并更新（按资产编号去重，推荐）</option>
-                <option value="insert">仅新增（编号已存在的跳过）</option>
+                <option value="insert">仅新增（本单位内编号已存在的跳过）</option>
                 <option value="replace">清空当前数据后全部导入</option>
               </select>
             </div>
@@ -255,13 +255,17 @@ Pages.import = {
             </div>
           </div>
           <div class="muted" style="font-size:12px;margin-top:10px;line-height:1.7">
-            去重依据：<b>资产编号</b>。编号为空的记录始终按新增处理。<br>
+            去重依据：<b>所属单位 + 资产编号</b>（不同单位允许相同编号）。编号为空的记录始终按新增处理。<br>
             「清空后导入」会删除当前${Session.user && Session.user.unit ? `单位（${esc(Session.user.unit)}）下` : '全部'}的资产数据，请谨慎操作。
           </div>
           <div style="margin-top:14px;display:flex;gap:8px;align-items:center">
             <button class="btn pri lg" id="im-go">开始导入 ${ImportState.total} 条</button>
             <button class="btn" id="im-cancel">取消</button>
             <span id="im-res" style="font-size:12.5px"></span>
+          </div>
+          <div id="im-prog" style="display:none;margin-top:12px">
+            <div class="progress"><div class="p" style="width:0%"></div></div>
+            <div class="muted" id="im-prog-txt" style="font-size:11.5px;margin-top:6px">正在准备导入…</div>
           </div>
         </div>
       </div>`);
@@ -276,6 +280,9 @@ Pages.import = {
       on($('#im-go', card), 'click', async () => {
         const btn = $('#im-go', card);
         const res = $('#im-res', card);
+        const prog = $('#im-prog', card);
+        const progBar = $('.p', prog);
+        const progTxt = $('#im-prog-txt', card);
         const mode = $('#im-mode', card).value;
         const unit = $('#im-unit', card).value.trim();
         if (mode === 'replace') {
@@ -284,11 +291,52 @@ Pages.import = {
         btn.disabled = true;
         btn.textContent = '导入中…';
         res.className = 'muted';
-        res.textContent = '正在写入数据库…';
+        res.textContent = '正在校验并写入数据库…';
+        const payload = { token: ImportState.token, mode, unit, mapping: ImportState.mapping };
+
+        // 进度轮询：与备份恢复/离线地图导入同款，提交后按 token 拉取阶段进度
+        let timer = null;
+        const stopPoll = () => { if (timer) { clearInterval(timer); timer = null; } };
+        const startPoll = () => {
+          stopPoll();
+          prog.style.display = 'block';
+          progBar.style.width = '0%';
+          progTxt.textContent = '正在准备导入…';
+          const tick = async () => {
+            try {
+              const p = await API.get('/api/import/progress?token=' + encodeURIComponent(ImportState.token));
+              if (!p || p.phase === 'idle') return; // 尚未进入写入阶段（如确认闸门）
+              const pct = p.total ? Math.min(100, Math.round(p.done / p.total * 100)) : 0;
+              progBar.style.width = pct + '%';
+              progTxt.textContent = (p.label || '正在导入…') + `（${pct}%）`;
+            } catch (e) { /* 轮询失败不影响提交本身 */ }
+          };
+          timer = setInterval(tick, 250);
+        };
+        const endPoll = () => { stopPoll(); prog.style.display = 'none'; };
+
         try {
-          const r = await API.post('/api/import/commit', {
-            token: ImportState.token, mode, unit, mapping: ImportState.mapping,
-          });
+          let r;
+          // 需先探测是否跨单位同编号（该请求不写库、不启动进度），无冲突则直接写入；
+          // 为避免进度条在探测阶段空转，探测不轮询，确认写入时才启动。
+          const probe = await API.post('/api/import/commit', Object.assign({}, payload, { probe: true }));
+          if (probe && probe.needConfirm) {
+            const list = probe.conflicts || [];
+            const msg = list.map((x) => `已存在的同编号（编号${esc(String(x.no || ''))}）资产属于「${esc(String(x.unit || ''))}」，不影响本次导入，请核实。`).join('<br>')
+              + (probe.conflictCount > list.length ? `<br>……另有 ${probe.conflictCount - list.length} 条同类提示` : '')
+              + '<br><br>点击［确认］继续导入，点击［取消］放弃导入。';
+            const goOn = await confirmDlg(msg, '发现其它单位的同编号资产', '确认');
+            if (!goOn) {
+              btn.disabled = false;
+              btn.textContent = '开始导入 ' + ImportState.total + ' 条';
+              res.className = 'muted';
+              res.textContent = '已放弃本次导入，未写入任何数据；可修改默认所属单位后重试。';
+              return;
+            }
+          }
+          startPoll();
+          r = await API.post('/api/import/commit', Object.assign({}, payload, { confirmed: true }));
+          endPoll();
           res.className = '';
           const tgt = String(($('#im-unit', card) || {}).value || '').trim();
           const skips = r.skips || [];
@@ -305,6 +353,7 @@ Pages.import = {
           await Session.loadOptions(true);
           $('#im-cancel', card).textContent = '导入其它文件';
         } catch (e) {
+          endPoll();
           res.innerHTML = `<span style="color:var(--danger)">${esc(e.message)}</span>`;
           btn.disabled = false;
           btn.textContent = '重试导入';

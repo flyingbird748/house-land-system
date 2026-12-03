@@ -10,6 +10,7 @@
  */
 const store = require('./store.js');
 const repo = require('./repo.js');
+const offlinemap = require('./offlinemap.js');
 const http = require('http');
 const https = require('https');
 const { URL } = require('url');
@@ -21,6 +22,8 @@ const DEFAULT_MAP = () => ({
   provider: 'tmap',
   keys: { tmap: '', tianditu: '' },
   center: Object.assign({}, DEFAULT_CENTER),
+  // 离线地图：auto = 在线地图不可用时自动降级到本机离线数据包
+  offline: { auto: true, region: offlinemap.REGION },
 });
 
 /** 各服务商默认接口地址：sdkBase = JS SDK 加载地址；apiBase = 服务端数据接口地址
@@ -96,9 +99,33 @@ const PROVIDERS = [
       '若只填了浏览器端密钥，地图可正常显示，但「地址批量解析」会因服务端权限不足而失败。',
     ],
   },
+  {
+    key: 'offline',
+    name: '离线地图（重庆市）',
+    sdk: '本地瓦片渲染（无需外网 / 无需密钥）',
+    keyLabel: '无需密钥',
+    keyPlaceholder: '离线地图不需要密钥',
+    coord: 'GCJ-02（与系统存储坐标一致）',
+    consoleUrl: '',
+    docUrl: '',
+    offline: true,
+    needServices: ['本机离线地图数据包（重庆市）'],
+    steps: [
+      { t: '下载离线数据包', d: '在下方「离线地图数据」卡片点「下载 / 更新数据包」，系统会把重庆市范围内的底图瓦片抓到本机 data/offline/chongqing/。首次约 90MB，按网络情况需 1–5 分钟。' },
+      { t: '在内网机器之间迁移', d: '无法联网的机器可先在有网的机器导出 zip，再用「导入数据包」上传；数据包只落在本机，不进仓库、不随安装包分发。' },
+      { t: '选择本项并保存', d: '把「离线地图（重庆市）」选为当前服务商并保存，重新进入地图标注 / 房产预览即可完全离线使用。' },
+      { t: '断网自动切换（可选）', d: '保持「在线地图不可用时自动切换」开启，平时仍用在线地图；一旦探测到外网不通，系统会自动改用离线底图，无需人工干预。' },
+    ],
+    notes: [
+      '离线底图覆盖重庆市全域（z8–z12）、主城区（z13–z14）、核心城区（z15–z16）；放大到更高层级时自动用父级瓦片放大显示，清晰度会下降但位置准确。',
+      '离线模式下的点位、多边形、行政边界、信息窗等功能与在线完全一致；地址解析 / 地点搜索仍需要服务器能访问在线地图服务并已配置密钥。',
+      '底图瓦片来自国内具备测绘资质的地图服务商，仅供本机离线浏览，版权归服务商所有，请勿对外分发或商用。',
+    ],
+  },
 ];
 
 const PROVIDER_KEYS = PROVIDERS.map((p) => p.key);
+const ONLINE_PROVIDER_KEYS = PROVIDER_KEYS.filter((k) => k !== 'offline');
 
 /** 读取并补齐默认字段（配置存在 settings 表的 map 键里） */
 async function get() {
@@ -108,11 +135,13 @@ async function get() {
     provider: PROVIDER_KEYS.indexOf(cur.provider) >= 0 ? cur.provider : base.provider,
     keys: Object.assign({}, base.keys, cur.keys || {}),
     center: Object.assign({}, base.center, cur.center || {}),
+    offline: Object.assign({}, base.offline, (cur.offline && typeof cur.offline === 'object') ? cur.offline : {}),
   };
-  // 接口地址：默认 < 已存（留空则回落默认）
+  out.offline.auto = out.offline.auto !== false;
+  // 接口地址：默认 < 已存（留空则回落默认）；离线地图没有外部接口，不生成条目
   const eps = (cur.endpoints && typeof cur.endpoints === 'object') ? cur.endpoints : {};
   const endpoints = {};
-  PROVIDER_KEYS.forEach((k) => {
+  ONLINE_PROVIDER_KEYS.forEach((k) => {
     const d = DEFAULT_ENDPOINTS[k] || { sdkBase: '', apiBase: '' };
     const e = eps[k] || {};
     endpoints[k] = {
@@ -131,7 +160,9 @@ async function set(patch) {
     provider: PROVIDER_KEYS.indexOf(patch.provider) >= 0 ? patch.provider : cur.provider,
     keys: Object.assign({}, cur.keys, patch.keys || {}),
     center: Object.assign({}, cur.center, patch.center || {}),
+    offline: Object.assign({}, cur.offline, (patch.offline && typeof patch.offline === 'object') ? patch.offline : {}),
   };
+  next.offline.auto = next.offline.auto !== false;
   const cl = Number(next.center.lat);
   const cg = Number(next.center.lng);
   const cz = Number(next.center.zoom);
@@ -143,7 +174,7 @@ async function set(patch) {
   // 接口地址：默认 < 已存 < 提交（留空保存即回落默认）
   const eps = (patch.endpoints && typeof patch.endpoints === 'object') ? patch.endpoints : {};
   const endpoints = {};
-  PROVIDER_KEYS.forEach((k) => {
+  ONLINE_PROVIDER_KEYS.forEach((k) => {
     const d = DEFAULT_ENDPOINTS[k] || { sdkBase: '', apiBase: '' };
     const e = eps[k] || {};
     endpoints[k] = {
@@ -153,10 +184,11 @@ async function set(patch) {
   });
   next.endpoints = endpoints;
   await repo.settings.set('map', next);
+  offlinemap.resetPing(); // 管理员主动调整后重新探测，避免旧缓存继续强制离线
   return next;
 }
 
-/** 设置页用：完整配置 + 服务商清单（含注册指引） */
+/** 设置页用：完整配置 + 服务商清单（含注册指引）+ 离线数据包状态 */
 async function adminView() {
   const c = await get();
   return {
@@ -164,16 +196,35 @@ async function adminView() {
     providers: PROVIDERS,
     defaultCenter: DEFAULT_CENTER,
     defaultEndpoints: DEFAULT_ENDPOINTS,
+    offline: offlinemap.status(),
+    online: await offlinemap.ping(), // 设置页提示「断网自动切换」当前是否会触发
   };
 }
 
-/** 前端地图加载用：当前服务商 + 该服务商的 Key + 默认视野 */
+/**
+ * 前端地图加载用：当前生效服务商 + Key + 默认视野 + 离线包信息。
+ *
+ * 自动降级在服务端判定：配置了离线包且开启 auto 时，服务端探测在线地图可达性
+ * （结果带缓存），不通就把 effectiveProvider 切成 offline 一并返回。前端因此
+ * 不需要额外请求，也不会出现「先加载在线 SDK、失败后再重建」的闪烁。
+ */
 async function publicConfig() {
   const c = await get();
-  const p = PROVIDERS.find((x) => x.key === c.provider) || PROVIDERS[0];
-  const key = (c.keys[c.provider] || '').trim();
+  const info = offlinemap.publicInfo();
+  const offline = Object.assign({}, info, { auto: c.offline.auto !== false });
+  let provider = c.provider;
+  let offlineFallback = false;
+  if (provider !== 'offline' && offline.available && offline.auto && !(await offlinemap.ping())) {
+    provider = 'offline';
+    offlineFallback = true;
+  }
+  const p = PROVIDERS.find((x) => x.key === provider) || PROVIDERS[0];
+  const key = (c.keys[provider] || '').trim();
   return {
-    provider: c.provider,
+    provider,
+    configuredProvider: c.provider,
+    serviceProvider: serviceProvider(c), // 离线模式下地址解析实际复用的在线服务商（决定坐标换算）
+    offlineFallback,
     providerName: p.name,
     providerSdk: p.sdk,
     coord: p.coord,
@@ -181,7 +232,17 @@ async function publicConfig() {
     hasKey: !!key,
     center: c.center,
     endpoints: c.endpoints,
+    offline,
   };
+}
+
+/**
+ * 离线模式下服务端地理编码 / 搜索 / 逆编码仍尽量复用已配置密钥的在线服务商
+ * （服务器可能通外网，只是浏览器侧无法加载在线地图）。无密钥时返回 ''。
+ */
+function serviceProvider(c) {
+  if (c.provider !== 'offline') return c.provider;
+  return ONLINE_PROVIDER_KEYS.find((k) => String(c.keys[k] || '').trim()) || '';
 }
 
 function maskKey(k) {
@@ -195,13 +256,14 @@ function maskKey(k) {
 /**
  * 服务端 GET JSON（内置 http/https，不依赖 fetch —— Android 内置 Node
  * 运行时（nodejs-mobile）是精简构建，不保证带 undici/fetch）。
+ * headers 可选：天地图「浏览器端」密钥需要带浏览器 UA 才肯放行。
  */
-function httpJson(url, timeoutMs) {
+function httpJson(url, timeoutMs, headers) {
   return new Promise((resolve, reject) => {
     let u;
     try { u = new URL(url); } catch (e) { reject(new Error('非法的 URL：' + url)); return; }
     const mod = u.protocol === 'https:' ? https : http;
-    const req = mod.get(url, { timeout: timeoutMs || 8000 }, (res) => {
+    const req = mod.get(url, { timeout: timeoutMs || 8000, headers: headers || {} }, (res) => {
       const chunks = [];
       res.on('data', (c) => chunks.push(c));
       res.on('end', () => {
@@ -216,6 +278,85 @@ function httpJson(url, timeoutMs) {
   });
 }
 
+/* ------------------------------ 瓦片代理 ------------------------------ */
+/**
+ * 天地图把应用分成「浏览器端」和「服务端」两类，服务端密钥不允许浏览器
+ * 直接请求瓦片（带浏览器 UA 时返回 403「权限类型错误」，JSON 响应又会被
+ * 浏览器的 ORB 拦截，最终表现为地图整片空白）。由后端转发瓦片即可正常
+ * 拿到图片：后端请求不带浏览器 UA，服务端密钥合法可用。
+ *
+ * 安全约束：目标域名与路径严格白名单（防 SSRF），密钥一律取系统配置，
+ * 不接受前端传入的 tk；瓦片坐标只接受纯数字。
+ */
+function httpBuffer(url, timeoutMs, headers) {
+  return new Promise((resolve, reject) => {
+    let u;
+    try { u = new URL(url); } catch (e) { reject(new Error('非法的 URL')); return; }
+    const mod = u.protocol === 'https:' ? https : http;
+    const req = mod.get(url, { timeout: timeoutMs || 10000, headers: headers || {} }, (res) => {
+      const chunks = [];
+      res.on('data', (c) => chunks.push(c));
+      res.on('end', () => resolve({
+        status: res.statusCode,
+        type: res.headers['content-type'] || 'image/png',
+        buf: Buffer.concat(chunks),
+      }));
+    });
+    req.on('timeout', () => req.destroy(new Error('请求超时')));
+    req.on('error', reject);
+  });
+}
+
+/** 天地图「浏览器端」密钥要求带浏览器 UA，「服务端」密钥则不能带，故两套请求姿势都要试 */
+const TD_BROWSER_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36';
+
+const TILE_HOST_RE = /^t[0-7]\.tianditu\.(gov\.cn|com)$/;
+const TILE_PATH_RE = /^\/(vec|cva|img|cia|cta|ter|ibo)_([cw])\/wmts$/;
+
+/** 校验并构造天地图瓦片上游地址，返回 { status, type, buf } */
+async function fetchTile(rawBase, col, row, matrix) {
+  let u;
+  try { u = new URL(String(rawBase || '')); } catch (e) { throw new Error('非法瓦片地址'); }
+  if (u.protocol !== 'http:' && u.protocol !== 'https:') throw new Error('非法瓦片协议');
+  if (!TILE_HOST_RE.test(u.hostname)) throw new Error('非法瓦片域名');
+  const pm = TILE_PATH_RE.exec(u.pathname);
+  if (!pm) throw new Error('非法瓦片路径');
+  if (![col, row, matrix].every((v) => /^\d{1,7}$/.test(String(v == null ? '' : v)))) {
+    throw new Error('非法瓦片坐标');
+  }
+  const c = await get();
+  const key = String(c.keys.tianditu || '').trim();
+  if (!key) throw new Error('未配置天地图密钥');
+
+  // 只保留官方固定参数，忽略前端传来的任何查询串
+  const target = new URL(u.pathname, u.protocol + '//' + u.hostname);
+  target.searchParams.set('SERVICE', 'WMTS');
+  target.searchParams.set('REQUEST', 'GetTile');
+  target.searchParams.set('VERSION', '1.0.0');
+  target.searchParams.set('LAYER', pm[1]);
+  target.searchParams.set('STYLE', 'default');
+  // 图层坐标系：c = 经纬度投影（默认视野），w = 墨卡托；与 SDK 原始路径保持一致
+  target.searchParams.set('TILEMATRIXSET', pm[2]);
+  target.searchParams.set('FORMAT', 'tiles');
+  target.searchParams.set('tk', key);
+  target.searchParams.set('TILECOL', String(col));
+  target.searchParams.set('TILEROW', String(row));
+  target.searchParams.set('TILEMATRIX', String(matrix));
+  const url = target.toString();
+
+  let r = await httpBuffer(url, 10000);
+  // 兼容「浏览器端」密钥：若服务端方式被拒，带浏览器 UA 再试一次
+  if (r.status !== 200 || !/^image\//.test(r.type)) {
+    try {
+      const r2 = await httpBuffer(url, 10000, {
+        'User-Agent': TD_BROWSER_UA,
+      });
+      if (r2.status === 200 && /^image\//.test(r2.type)) r = r2;
+    } catch (e) { /* 保留首次结果 */ }
+  }
+  return r;
+}
+
 /** 取某服务商的「数据接口地址」（已回落默认） */
 async function apiBaseOf(pk) {
   const c = await get();
@@ -226,6 +367,12 @@ async function apiBaseOf(pk) {
 
 /** 连通性测试：用一次地理编码请求验证 Key 是否可用 */
 async function testKey(provider, key) {
+  if (provider === 'offline') {
+    const s = offlinemap.status();
+    return s.available
+      ? { ok: true, msg: '离线地图数据包可用：' + (s.info.region || '重庆市') + '，共 ' + s.info.tiles + ' 片瓦片，无需密钥' }
+      : { ok: false, msg: '本机还没有离线地图数据包，请先在「离线地图数据」卡片下载或导入' };
+  }
   const k = String(key || '').trim();
   if (!k) {
     return provider === 'tmap'
@@ -257,12 +404,13 @@ async function testKey(provider, key) {
 /** 地理编码（地址 → 坐标）；返回 { lng, lat } 或 null */
 async function geocode(address) {
   const c = await get();
-  const key = (c.keys[c.provider] || '').trim();
+  const sp = serviceProvider(c);
+  const key = sp ? (c.keys[sp] || '').trim() : '';
   const addr = String(address || '').trim();
   if (!addr || !key) return null;
-  const base = await apiBaseOf(c.provider);
+  const base = await apiBaseOf(sp);
   try {
-    if (c.provider === 'tianditu') {
+    if (sp === 'tianditu') {
       const url = joinEndpoint(base, 'geocoder?ds=' + encodeURIComponent(JSON.stringify({ keyWord: addr })) + '&tk=' + encodeURIComponent(key));
       const r = await httpJson(url, 8000);
       const j = r.json || {};
@@ -294,15 +442,16 @@ async function geocode(address) {
  */
 async function search(keyword, limit) {
   const c = await get();
-  const key = (c.keys[c.provider] || '').trim();
+  const sp = serviceProvider(c);
+  const key = sp ? (c.keys[sp] || '').trim() : '';
   const kw = String(keyword || '').trim();
   const n = Math.max(1, Math.min(20, Number(limit) || 10));
   if (!kw) return { ok: false, msg: '缺少搜索关键词', items: [] };
   if (!key) return { ok: false, msg: '未配置地图服务密钥，无法搜索地点', items: [] };
 
-  const base = await apiBaseOf(c.provider);
+  const base = await apiBaseOf(sp);
   try {
-    if (c.provider === 'tianditu') {
+    if (sp === 'tianditu') {
       // 天地图搜索服务 v2：queryType=12 普通搜索，mapBound 限定中国范围
       const postStr = JSON.stringify({
         keyWord: kw, level: 12, mapBound: '73,3,136,54', queryType: 12, count: n, start: 0,
@@ -354,11 +503,12 @@ async function search(keyword, limit) {
 /** 逆地理编码（坐标 → 地址）；返回字符串或 '' */
 async function reverse(lng, lat) {
   const c = await get();
-  const key = (c.keys[c.provider] || '').trim();
+  const sp = serviceProvider(c);
+  const key = sp ? (c.keys[sp] || '').trim() : '';
   if (!key || !Number.isFinite(lng) || !Number.isFinite(lat)) return '';
-  const base = await apiBaseOf(c.provider);
+  const base = await apiBaseOf(sp);
   try {
-    if (c.provider === 'tianditu') {
+    if (sp === 'tianditu') {
       const url = joinEndpoint(base, 'geocoder?postStr=')
         + encodeURIComponent(JSON.stringify({ lon: Number(lng.toFixed(6)), lat: Number(lat.toFixed(6)), ver: 1 }))
         + '&type=geocode&tk=' + encodeURIComponent(key);
@@ -497,37 +647,89 @@ async function districtTmap(nm, key, mo, city, base) {
 }
 
 /**
- * 天地图：行政区划查询（administrative），返回境界面 rings。
- * 天地图是国家基础地理信息数据源，区县数据比商业地图厂商完整（含江北、渝北等）。
+ * 天地图行政区划 V2.0 请求。
+ *
+ * 旧版 /administrative（postStr + type=query）已下线：线上请求会被天地图
+ * 的 WAF 直接以 418「您的请求疑似攻击行为」HTML 页拦截，永远拿不到 JSON。
+ * 现行接口为 /v2/administrative?keyword=…&childLevel=0&extensions=true&tk=…
+ *
+ * 两种密钥类型都要兼容：服务端密钥不能带浏览器 UA，浏览器端密钥则必须带
+ * （否则 403「权限类型错误」），所以第一次直连、失败后带 UA 重试一次。
  */
-async function districtTianditu(nm, key, base) {
-  const postStr = JSON.stringify({
-    searchWord: { keyword: nm, level: 12, dataType: 'year' },
-    searchType: '1', needAll: 'true',
-  });
-  const r = await httpJson(joinEndpoint(base, 'administrative?postStr=')
-    + encodeURIComponent(postStr) + '&type=query&tk=' + encodeURIComponent(key), 12000);
-  const j = r.json || {};
-  if (j.status !== '0') {
-    return { ok: false, msg: '天地图返回：' + (j.msg || j.status || '未知错误'), rings: [] };
+async function tdAdministrative(base, key, params) {
+  const qs = Object.keys(params)
+    .map((k) => k + '=' + encodeURIComponent(params[k]))
+    .join('&') + '&tk=' + encodeURIComponent(key);
+  const url = joinEndpoint(base, 'v2/administrative') + '?' + qs;
+  let r = await httpJson(url, 12000);
+  if (!r.json || Number(r.json.status) !== 200) {
+    try {
+      const r2 = await httpJson(url, 12000, { 'User-Agent': TD_BROWSER_UA });
+      if (r2.json && Number(r2.json.status) === 200) r = r2;
+    } catch (e) { /* 保留首次结果 */ }
   }
-  const raw = [].concat(j.rings || [], (j.districtBean && j.districtBean.rings) || []);
-  const rings = raw.map((x) => {
-    const s = typeof x === 'string' ? x : String((x && x.points) || '');
-    return s.split(';').map((p) => {
-      const ab = String(p).split(',');
+  return r;
+}
+
+/** 解析 WKT 边界（POLYGON / MULTIPOLYGON，坐标为「经度 纬度」）为环数组 */
+function parseWktRings(wkt) {
+  const s = String(wkt || '');
+  if (!s || s.indexOf('POLYGON') < 0 || s.indexOf('EMPTY') >= 0) return [];
+  const rings = [];
+  const re = /\(\(([^()]*)\)\)/g;
+  let m;
+  while ((m = re.exec(s))) {
+    const pts = m[1].split(',').map((seg) => {
+      const ab = seg.trim().split(/\s+/);
       const lng = Number(ab[0]);
       const lat = Number(ab[1]);
-      if (!Number.isFinite(lng) || !Number.isFinite(lat)) return null;
-      return wgs84ToGcj02(lng, lat); // 统一换算到 GCJ-02，避免与资产点位错位
+      return Number.isFinite(lng) && Number.isFinite(lat) ? { lng, lat } : null;
     }).filter(Boolean);
-  }).filter((r) => r.length >= 3);
-  if (!rings.length) {
+    if (pts.length >= 3) rings.push(pts);
+  }
+  return rings;
+}
+
+/**
+ * 天地图：行政区划查询（V2.0），返回境界面 rings。
+ * 天地图是国家基础地理信息数据源，区县数据比商业地图厂商完整（含江北、渝北等）。
+ */
+async function districtTianditu(nm, key, base, city) {
+  const r = await tdAdministrative(base, key, {
+    keyword: nm, childLevel: 0, extensions: 'true',
+  });
+  const j = r.json;
+  if (!j) {
+    return { ok: false, msg: '天地图返回了非 JSON 内容（接口地址或密钥可能被拦截）', rings: [] };
+  }
+  if (Number(j.status) !== 200) {
+    return { ok: false, msg: '天地图返回：' + (j.msg || j.status || '未知错误'), rings: [] };
+  }
+  let list = ((j.data || {}).district) || [];
+  if (!list.length) {
     return {
       ok: false,
-      msg: '天地图未返回「' + nm + '」的边界，请确认该密钥为「服务端」应用且已开通行政区划服务',
+      msg: '天地图未返回「' + nm + '」的边界（该区县可能已并入新区，或密钥未开通行政区划服务）',
       rings: [],
     };
+  }
+  // 同名区县（朝阳区、城关区等）消歧：先解析所属市的 GB，再取 pgb 匹配的那条
+  if (list.length > 1 && city) {
+    try {
+      const cr = await tdAdministrative(base, key, { keyword: city, childLevel: 0, extensions: 'false' });
+      const cl = ((cr.json || {}).data || {}).district || [];
+      const cHit = cl.filter((x) => String(x.name) === city)[0] || cl[0];
+      if (cHit && cHit.gb) {
+        const same = list.filter((x) => String(x.pgb) === String(cHit.gb));
+        if (same.length) list = same;
+      }
+    } catch (e) { /* 消歧失败就用第一条 */ }
+  }
+  const hit = list[0];
+  const rings = parseWktRings(hit.boundary)
+    .map((ring) => ring.map((p) => wgs84ToGcj02(p.lng, p.lat)));
+  if (!rings.length) {
+    return { ok: false, msg: '天地图未返回「' + nm + '」的边界数据', rings: [] };
   }
   return { ok: true, msg: '', name: nm, rings, source: '天地图' };
 }
@@ -551,8 +753,12 @@ async function district(name, opts) {
   // 这样即便底图仍是腾讯，也能拿到国家权威的区县边界。
   const tdKey = String(c.keys.tianditu || '').trim();
   const useTd = !!tdKey;
-  const src = useTd ? 'tianditu' : c.provider;
-  const key = useTd ? tdKey : String(c.keys[c.provider] || '').trim();
+  // 离线模式下没有「离线服务商」的在线接口：若服务器仍通外网且有密钥，
+  // 复用该在线服务商取边界；否则明确返回提示，不把 'offline' 当服务商去请求。
+  const src = useTd ? 'tianditu'
+    : (c.provider === 'offline' ? (String(c.keys.tmap || '').trim() ? 'tmap' : '') : c.provider);
+  if (!src) return { ok: false, msg: '离线模式下未配置在线地图密钥，无法获取行政区划边界', rings: [] };
+  const key = useTd ? tdKey : String(c.keys[src] || '').trim();
   if (!key) return { ok: false, msg: '未配置地图服务密钥，无法获取行政区划边界', rings: [] };
 
   const mo = Number(o.maxOffset) || 500;
@@ -563,7 +769,7 @@ async function district(name, opts) {
   let out;
   try {
     out = useTd
-      ? await districtTianditu(nm, key, base)
+      ? await districtTianditu(nm, key, base, city)
       : await districtTmap(nm, key, mo, city, base);
   } catch (e) {
     out = { ok: false, msg: '行政区划边界获取失败：' + (e.message || String(e)), rings: [] };
@@ -579,6 +785,9 @@ async function district(name, opts) {
 function parseUnitDistrict(unitName) {
   // 先去掉「国家税务总局」等系统前缀，否则会把「总局重庆市」误当成市名
   let s = String(unitName || '').trim().replace(/^国家税务总局/, '');
+  // 再去掉省级前缀（甘肃省 / 内蒙古自治区 …）：否则「甘肃省兰州市城关区」
+  // 去掉市名后会剩下「甘肃省城关区」，区县名被解析成「甘城关区」而查不到边界。
+  s = s.replace(/^[\u4e00-\u9fa5]{2,10}?(?:省|自治区|特别行政区)/, '');
   const cm = s.match(/([\u4e00-\u9fa5]{2,4}市)/);
   const city = cm ? cm[1] : '';
   const rest = s.replace(/([\u4e00-\u9fa5]{2,4}市)/, '').trim();
@@ -586,9 +795,16 @@ function parseUnitDistrict(unitName) {
   return { city, name: nm ? nm[0] : '' };
 }
 
+/** 清空进程内缓存（供「清除数据」恢复出厂设置时调用，避免旧服务商的边界结果残留） */
+function clearCache() {
+  DIST_CACHE.clear();
+  LIST_IDX = null;
+}
+
 module.exports = {
   PROVIDERS, PROVIDER_KEYS, DEFAULT_CENTER, DEFAULT_ENDPOINTS,
   get, set, adminView, publicConfig, maskKey,
   testKey, geocode, reverse, search,
-  district, parseUnitDistrict,
+  district, parseUnitDistrict, fetchTile,
+  clearCache,
 };

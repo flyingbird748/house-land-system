@@ -13,7 +13,8 @@
  *   1. 分母：第一部分「占土地房屋资产总面积」的分母是【统计范围内全部资产面积合计】；
  *      第二、三、四、五部分「占比」的分母是【自有资产面积合计】（模板注明按面积统计）。
  *   2. 面积一律取「产权面积（area）」；仅「人均占用办公用房」使用「办公用房使用面积」。
- *   3. 权属来源：按「是否租入借入 + 产权形式」判定自有 / 借入 / 租入。
+ *   3. 权属来源：优先按「当前使用状态」（导入模板列举：自用/出借/出租/闲置/借入/租入/其他）
+ *      判定自有 / 借入 / 租入；老台账只填了「是否租入借入 / 产权形式」的用旧字段兜底。
  */
 const fs = require('fs');
 const path = require('path');
@@ -31,6 +32,29 @@ function readTemplate() {
   } catch (e) {
     return FALLBACK_TEMPLATE;
   }
+}
+
+/** 取本次使用的模板：系统管理员自定义的优先（由 server.js 从 settings 读出传入），否则用磁盘默认。
+ *  自定义内容必须含占位符，否则视为无效回退默认，避免整篇报告变成纯静态文字。 */
+function pickTemplate(custom) {
+  if (typeof custom === 'string' && custom.trim() && custom.indexOf('{{') >= 0) return custom;
+  return readTemplate();
+}
+
+/** 默认模板正文未使用、但可在「编辑模板」里插入的扩展占位符（均有汇总规则） */
+const EXTRA_TOKENS = ['租入占比', '借入占比', '租入对象', '借入对象'];
+
+/** 模板里出现的占位符令牌（去重、保序），外加扩展占位符，供前端编辑时参考与保存校验 */
+function templateTokens(tpl) {
+  const out = [];
+  const re = /\{\{\s*([^{}]+?)\s*\}\}/g;
+  let m;
+  while ((m = re.exec(String(tpl || '')))) {
+    const t = m[1].trim();
+    if (out.indexOf(t) < 0) out.push(t);
+  }
+  EXTRA_TOKENS.forEach((t) => { if (out.indexOf(t) < 0) out.push(t); });
+  return out;
 }
 
 /* ------------------------------ 小工具 ------------------------------ */
@@ -78,14 +102,19 @@ function joinTxt(arr, empty) {
   return arr && arr.length ? arr.join('、') : (empty || '无');
 }
 
-/** 出租/出借对象：去掉「出租给」「出借给」等句首动词，避免出现「主要出租给 出租给×× 使用」 */
+/** 对象名称：去掉「出租给」「租入自」等句首动词，避免出现「主要租入给 租入×× 使用」 */
 function cleanTarget(s) {
-  return String(s || '').replace(/^(出租给|出借给|租给|借给|出租至|出借至)+/, '').trim();
+  return String(s || '').replace(/^(出租给|出借给|租给|借给|出租至|出借至|租入自|借入自|租入给|借入给|租入|借入|租用|借用)+/, '').trim();
 }
 /** 出租/出借整句：有对象时「主要××给…使用」，无对象时给一句完整的话，避免出现「主要用于无」 */
 function targetSentence(list, verb, emptyTxt) {
   const arr = topValues(list, 'useUnit', 3, 24).map(cleanTarget).filter(Boolean);
   return arr.length ? `主要${verb}给${arr.join('、')}使用` : emptyTxt;
+}
+/** 租入/借入整句：按「租入借入单位（个人）」取对象，拼成「主要向××租入/借入」 */
+function sourceTargetSentence(list, verb, emptyTxt) {
+  const arr = topValues(list, 'leaseParty', 3, 24).map(cleanTarget).filter(Boolean);
+  return arr.length ? `主要向${arr.join('、')}${verb}` : emptyTxt;
 }
 /** 用途短语：有值返回「，主要用于××」；该类用房为 0 处时返回空串（模板里紧跟着句号或「，其中」） */
 function usagePhrase(sub, field) {
@@ -97,13 +126,16 @@ function usagePhrase(sub, field) {
 
 const LEASE_IN_YES = ['是', '借入', '租入'];
 
-/** 权属来源：自有 / 借入 / 租入 */
+/** 权属来源：自有 / 借入 / 租入（优先按「当前使用状态」，与导入模板选项一致） */
 function sourceOf(a) {
+  const st = String(a.useStatus || '').trim();
+  if (st === '租入') return '租入';
+  if (st === '借入' || st === '借用') return '借入'; // 「借用」为历史值，兼容老台账
   const li = String(a.leasedIn || '').trim();
   if (li === '租入') return '租入';
   if (li === '借入') return '借入';
   if (li === '是') {
-    // 只填了「是」时按租入借入期限/租金判断：有租金视为租入，否则视为借入
+    // 只填了「是」时按租入借入租金判断：有租金视为租入，否则视为借入
     return num(a.leaseRent) > 0 ? '租入' : '借入';
   }
   if (a.titleType === '从政府借用') return '借入';
@@ -113,19 +145,20 @@ const isOwn = (a) => sourceOf(a) === '自有';
 const isBorrow = (a) => sourceOf(a) === '借入';
 const isRentIn = (a) => sourceOf(a) === '租入';
 
-/** 在用：自用 + 借用 + 租用（出借/闲置/已拆除不算本局在用） */
-const isInUse = (a) => a.useStatus === '自用' || isBorrow(a) || isRentIn(a);
+/** 在用：自用 + 借入 + 租入（模板口径；出借/闲置/历史遗留不算本局在用） */
+const isInUse = (a) => ['自用', '借入', '租入', '借用'].indexOf(String(a.useStatus || '').trim()) >= 0
+  || isBorrow(a) || isRentIn(a);
 
 const isOffice = (a) => a.category === '办公用房';
 /** 在用其他用房：在用且非办公用房、非土地 */
 const isOtherRoom = (a) => isInUse(a) && a.category !== '办公用房' && a.category !== '土地';
 
-/** 出租 / 出借（我方对外） */
-const isRentedOut = (a) => a.rentedOut === '出租' || (a.rentedOut === '是' && a.useStatus !== '出借');
-const isLentOut = (a) => a.rentedOut === '出借' || a.useStatus === '出借';
+/** 出租 / 出借（我方对外）：统一按「当前使用状态」字段统计 */
+const isRentedOut = (a) => a.useStatus === '出租';
+const isLentOut = (a) => a.useStatus === '出借';
 
-/** 闲置：状态为闲置，或长期/阶段性闲置标记为「是」 */
-const isIdle = (a) => a.useStatus === '闲置' || a.idleLong === '是' || a.idleStage === '是';
+/** 闲置：统一按「当前使用状态」字段统计 */
+const isIdle = (a) => a.useStatus === '闲置';
 
 /** 是否有产权：台账里「是 / 有」与「否 / 无」是同义异写，统一判定 */
 const isTitled = (v) => v === '有产权' || v === '是' || v === '有';
@@ -156,10 +189,18 @@ const STRUCTURES = [
   { key: '木结构', match: /木结构/ },
 ];
 
+/**
+ * 自有按权属情况三分类：严格按「产权形式」（titleType）字段判定。
+ *   不动产权证     = 产权形式「不动产权证」
+ *   其他权属证明   = 产权形式「权属证明」
+ *   无权属证明     = 产权形式为空 或「无」
+ * 注：早期版本按「是否有产权」(hasTitle) 反推后两类，口径与填报的产权形式不一致，已按此统一。
+ */
+const titleTypeOf = (a) => String(a.titleType == null ? '' : a.titleType).trim();
 const TITLE_KINDS = [
-  { key: '不动产权证', match: (a) => a.titleType === '不动产权证' },
-  { key: '其他权属证明', match: (a) => isTitled(a.hasTitle) && a.titleType !== '不动产权证' },
-  { key: '无权属证明', match: (a) => !isTitled(a.hasTitle) },
+  { key: '不动产权证', match: (a) => titleTypeOf(a) === '不动产权证' },
+  { key: '其他权属证明', match: (a) => titleTypeOf(a) === '权属证明' },
+  { key: '无权属证明', match: (a) => { const t = titleTypeOf(a); return t === '' || t === '无'; } },
 ];
 
 /* ------------------------------ 单位名称拆分 ------------------------------ */
@@ -352,9 +393,9 @@ async function build(assets, ctx) {
   put('自有处数', '自有资产处数', own.length, '权属来源判为「自有」的资产条数（既非借入也非租入）。');
   put('自有面积', '自有资产面积', nTxt(ownArea), '自有资产「产权面积」合计（㎡）。');
   put('自有原值', '自有资产原值（万元）', nTxt(sumVal(own) / 10000), '自有资产「原值」合计 ÷ 10000，保留两位小数。');
-  put('借入处数', '借入房产处数', borrow.length, '「是否租入借入」=借入，或「产权形式」=从政府借用的资产条数。');
+  put('借入处数', '借入房产处数', borrow.length, '「当前使用状态」=借入的资产条数；老台账未填该字段时用「是否租入借入」=借入或「产权形式」=从政府借用兜底。');
   put('借入面积', '借入房产面积', nTxt(sumArea(borrow)), '借入房产「产权面积」合计（㎡）。');
-  put('租入处数', '租入房产处数', rentIn.length, '「是否租入借入」=租入（或仅填「是」且存在租入租金）的资产条数。');
+  put('租入处数', '租入房产处数', rentIn.length, '「当前使用状态」=租入的资产条数；老台账未填该字段时用「是否租入借入」=租入（或仅填「是」且存在租入租金）兜底。');
   put('租入面积', '租入房产面积', nTxt(sumArea(rentIn)), '租入房产「产权面积」合计（㎡）。');
 
   /* ---- 一、按使用情况 ---- */
@@ -399,6 +440,16 @@ async function build(assets, ctx) {
   put('出借对象', '主要出借对象', targetSentence(lent, '出借', '暂无出借对象'),
     '出借房产按「使用单位（使用人）」出现频次取前 3 项、每项截断 24 字并去掉句首的「出借给」，拼成「主要出借给××使用」；无出借房产时输出「暂无出借对象」。');
 
+  // 租入 / 借入：与导入模板「当前使用状态」列举的口径一致，占比分母同为全部资产面积
+  put('租入占比', '租入房产面积占比', pct(sumArea(rentIn), totalArea),
+    '「当前使用状态」=租入的房产「产权面积」合计 ÷ 统计范围内全部资产面积合计，保留一位小数。');
+  put('借入占比', '借入房产面积占比', pct(sumArea(borrow), totalArea),
+    '「当前使用状态」=借入的房产「产权面积」合计 ÷ 统计范围内全部资产面积合计，保留一位小数。');
+  put('租入对象', '主要租入对象', sourceTargetSentence(rentIn, '租入', '暂无租入对象'),
+    '租入房产按「租入借入单位（个人）」出现频次取前 3 项、每项截断 24 字并去掉句首的「租入/租入自」，拼成「主要向××租入」；无租入房产时输出「暂无租入对象」。');
+  put('借入对象', '主要借入对象', sourceTargetSentence(borrow, '借入', '暂无借入对象'),
+    '借入房产按「租入借入单位（个人）」出现频次取前 3 项、每项截断 24 字并去掉句首的「借入/借入自」，拼成「主要向××借入」；无借入房产时输出「暂无借入对象」。');
+
   putGroup('闲置', '闲置房产', list.filter(isIdle), totalArea);
 
   const legacy = list.filter(isLegacy);
@@ -432,10 +483,19 @@ async function build(assets, ctx) {
     ['自其他房产', '自有其他房产', (a) => ['其他用房', '周转房', '其他'].indexOf(a.category) >= 0],
   ].forEach(([prefix, label, fn]) => putGroup(prefix, label, own.filter(fn), ownArea));
 
-  /* ---- 三、自有按权属 ---- */
+  /* ---- 三、自有按权属（严格按产权形式字段，统计范围为自有资产） ---- */
+  const TITLE_RULE_DESC = {
+    '不动产权证': '产权形式=「不动产权证」',
+    '其他权属证明': '产权形式=「权属证明」',
+    '无权属证明': '产权形式为空或「无」',
+  };
   TITLE_KINDS.forEach((k) => {
     const sub = own.filter(k.match);
     putGroup(k.key, `自有${k.key}`, sub, ownArea);
+    const desc = TITLE_RULE_DESC[k.key];
+    V[k.key + '处数'].rule = `自有资产中${desc}的条数（自有=非借入/租入的资产）。`;
+    V[k.key + '面积'].rule = `自有资产中${desc}的「产权面积」合计（㎡，保留两位）。`;
+    V[k.key + '占比'].rule = `${desc}的自有资产面积 ÷ 自有资产面积合计，保留一位小数。`;
   });
 
   /* ---- 四、自有房产按房龄 ---- */
@@ -496,7 +556,7 @@ async function build(assets, ctx) {
   }
 
   /* ---- 渲染 ---- */
-  const tpl = readTemplate();
+  const tpl = pickTemplate(c.template);
   const missing = [];
   let markdown = tpl.replace(/\{\{\s*([^{}]+?)\s*\}\}/g, (m, token) => {
     const t = String(token).trim();
@@ -540,4 +600,4 @@ async function build(assets, ctx) {
   };
 }
 
-module.exports = { build, mdToHtml, splitUnitName, staffNow, deptCount, officeCount, sourceOf, isLegacy, AGE_BUCKETS, STRUCTURES };
+module.exports = { build, mdToHtml, splitUnitName, staffNow, deptCount, officeCount, sourceOf, isLegacy, AGE_BUCKETS, STRUCTURES, pickTemplate, templateTokens, readTemplate };

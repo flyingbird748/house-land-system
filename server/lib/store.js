@@ -54,6 +54,19 @@ function secret() {
   return cachedSecret;
 }
 
+/**
+ * 重新生成服务端签名盐值（供「清除数据」恢复出厂设置时调用）。
+ * 先写库再改内存缓存：写库失败时缓存保持原值，避免出现「库里旧盐、进程新盐」
+ * 这种重启后旧令牌又复活的不一致状态。
+ * 换盐之后所有已签发的令牌立即校验失败，调用方应让当前用户重新登录。
+ */
+async function resetSecret() {
+  const s = crypto.randomBytes(32).toString('hex');
+  await repo.settings.set('secret', s);
+  cachedSecret = s;
+  return s;
+}
+
 /* ------------------------------ 业务主键 ------------------------------ */
 
 async function nextId(kind) {
@@ -101,6 +114,7 @@ module.exports = {
   ensureDir,
   initSecret,
   secret,
+  resetSecret,
   nextId,
   log,
   listLogs,

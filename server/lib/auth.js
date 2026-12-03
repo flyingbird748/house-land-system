@@ -6,6 +6,8 @@ const crypto = require('crypto');
 const { URL } = require('url');
 const store = require('./store.js');
 const repo = require('./repo.js');
+const time = require('./time.js');
+const org = require('./org.js');
 
 const TOKEN_TTL = 12 * 60 * 60 * 1000; // 12 小时
 
@@ -89,11 +91,17 @@ function can(user, perm) {
 }
 
 function publicUser(u) {
+  // 顶级汇总单位（有下级的最上层单位，如「国家税务总局重庆市税务局」）绑定的用户，
+  // 可用于放开报告页的区域组/自定义分组查看权限。用层级判定，不写死单位名。
+  let isTopUnit = false;
+  const unit = org.unitOfUser(u);
+  if (unit && !org.isSysAdmin(u) && org.levelOf(unit) === 0 && org.childrenOf(unit.id).length > 0) isTopUnit = true;
   return {
     id: u.id, username: u.username, name: u.name, role: u.role,
     unit: u.unit || '', unitId: u.unitId || '',
     roleLabel: (ROLES[u.role] || {}).label || u.role,
     roleKind: (ROLES[u.role] || {}).kind || 'unit',
+    isTopUnit,
     lastLoginAt: u.lastLoginAt || null,
   };
 }

@@ -1,7 +1,7 @@
 'use strict';
 /**
  * 房产图片管理（MySQL 版）
- *   · 每条资产最多 3 张（正面 / 侧面 / 室内 …）
+ *   · 每条资产最多 9 张（正面 / 侧面 / 室内 …）
  *   · 单张不超过 2MB，仅允许 jpg / png / gif / webp
  *   · 元信息存 images 表；二进制文件仍落盘在 data/images/<assetId>/ 下
  *     （服务端不做图片解码，避免依赖与内存开销）
@@ -12,7 +12,7 @@ const store = require('./store.js');
 const repo = require('./repo.js');
 const time = require('./time.js');
 
-const MAX_COUNT = 3;
+const MAX_COUNT = 9;
 const MAX_SIZE = 2 * 1024 * 1024;
 const LABELS = ['正面', '侧面', '室内', '其他'];
 
@@ -150,7 +150,56 @@ async function groupBy(assetIds) {
   return out;
 }
 
+/* ------------------------------ 备份 / 恢复：图片二进制 ------------------------------ */
+
+/** 备份包内图片条目名的严格格式（资产 id / 文件名都不允许出现路径分隔符） */
+const BACKUP_NAME_RE = /^images\/([A-Za-z0-9_]+)\/([A-Za-z0-9_]+\.(?:jpg|png|gif|webp))$/;
+
+/** 图片元信息对应的磁盘路径；不合法时返回 null */
+function backupFilePath(img) {
+  if (!img || !img.assetId || !img.file) return null;
+  try { return fileOf(img.assetId, img); } catch (e) { return null; }
+}
+
+/** 只判断文件是否存在（统计数量用，不把图片读进内存） */
+function hasBackupFile(img) {
+  const p = backupFilePath(img);
+  return !!p && fs.existsSync(p);
+}
+
+/** 按图片元信息读取磁盘文件，供备份打包；文件缺失时返回 null（元信息仍会进包） */
+function readForBackup(img) {
+  const file = backupFilePath(img);
+  if (!file || !fs.existsSync(file)) return null;
+  return { name: `images/${img.assetId}/${img.file}`, buf: fs.readFileSync(file) };
+}
+
+/** 从备份包写回磁盘；条目名不合法或文件超过单张上限时直接忽略 */
+function writeFromBackup(name, buf) {
+  const m = BACKUP_NAME_RE.exec(String(name || ''));
+  if (!m || !Buffer.isBuffer(buf) || !buf.length || buf.length > MAX_SIZE) return false;
+  const dir = dirOf(m[1]);
+  ensureDir();
+  if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, m[2]), buf);
+  return true;
+}
+
+/** 覆盖模式：删除指定资产的磁盘图片目录（数据库里的图片元信息由调用方清理） */
+function removeAssetsFiles(assetIds) {
+  let n = 0;
+  for (const id of assetIds || []) {
+    const s = String(id || '');
+    if (!ID_RE.test(s)) continue;
+    const dir = dirOf(s);
+    if (!fs.existsSync(dir)) continue;
+    try { fs.rmSync(dir, { recursive: true, force: true }); n++; } catch (e) { /* 只读环境忽略 */ }
+  }
+  return n;
+}
+
 module.exports = {
-  MAX_COUNT, MAX_SIZE, LABELS, IMG_DIR,
+  MAX_COUNT, MAX_SIZE, LABELS, IMG_DIR, BACKUP_NAME_RE,
   ofAsset, findOne, view, add, setLabel, remove, removeAsset, readFile, groupBy, sniff,
+  backupFilePath, readForBackup, hasBackupFile, writeFromBackup, removeAssetsFiles,
 };

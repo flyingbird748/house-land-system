@@ -23,7 +23,8 @@ const FIELDS = [
   { key: 'name', label: '资产名称', group: 'basic', type: 'text', width: 260, required: true, importAliases: ['资产名称'] },
   { key: 'sysName', label: '资产系统内资产名称', group: 'basic', type: 'text', width: 240, importAliases: ['资产系统内资产名称', '系统内资产名称'] },
   { key: 'useUnit', label: '使用单位（使用人）', group: 'basic', type: 'text', width: 220, importAliases: ['使用单位（使用人）', '使用单位(使用人)', '使用单位', '使用人'] },
-  { key: 'useStatus', label: '当前使用状态', group: 'basic', type: 'enum', width: 150, options: ['自用', '出借', '出租', '闲置', '借用', '已拆除', '其他'], importAliases: ['当前使用状态', '使用状态'] },
+  { key: 'useStatus', label: '当前使用状态', group: 'basic', type: 'enum', width: 150, options: ['自用', '出借', '出租', '闲置', '借入', '租入', '其他'], importAliases: ['当前使用状态', '使用状态'] },
+  { key: 'useStatusDetail', label: '详细使用状态', group: 'basic', type: 'text', width: 180, importAliases: ['详细使用状态', '详细状态'] },
   { key: 'assetNo', label: '资产编号', group: 'basic', type: 'text', width: 130, importAliases: ['资产编号'] },
   { key: 'category', label: '资产分类', group: 'basic', type: 'enum', width: 110, options: ['办公用房', '其他用房', '住宅', '车库', '周转房', '土地', '其他'], importAliases: ['资产分类'] },
   { key: 'purpose', label: '资产用途', group: 'basic', type: 'enum', width: 110, options: ['办公', '周转房', '住宅', '其他', '商业'], importAliases: ['资产用途', '用途'] },
@@ -51,22 +52,27 @@ const FIELDS = [
   { key: 'originalValue', label: '原值（元）', group: 'value', type: 'number', width: 150, unit: '元', importAliases: ['原值'] },
   { key: 'useDate', label: '投入使用日期', group: 'value', type: 'date', width: 130, importAliases: ['投入使用日期'] },
   { key: 'acquireDate', label: '取得日期', group: 'value', type: 'date', width: 130, importAliases: ['取得日期'] },
-  { key: 'age', label: '房龄（年）', group: 'value', type: 'number', width: 100, unit: '年', importAliases: ['房龄'] },
+  { key: 'age', label: '房龄（年）', group: 'value', type: 'number', width: 100, unit: '年', readOnly: true, autoFrom: 'acquireDate', hint: '由「取得日期」按当前时间自动计算，无需填写', importAliases: ['房龄'] },
   { key: 'overhauled', label: '是否大修', group: 'value', type: 'enum', width: 100, options: ['是', '否'], importAliases: ['是否大修'] },
   { key: 'overhaulDate', label: '大修时间', group: 'value', type: 'text', width: 120, importAliases: ['大修时间'] },
   { key: 'overhaulAmount', label: '大修金额（元）', group: 'value', type: 'number', width: 130, unit: '元', importAliases: ['大修金额'] },
 
   // ---------- 使用与处置 ----------
   { key: 'idleLong', label: '是否长期闲置', group: 'usage', type: 'enum', width: 120, options: ['是', '否'], importAliases: ['是否长期闲置'] },
+  { key: 'idleLongStart', label: '长期闲置起始时间', group: 'usage', type: 'text', width: 160, importAliases: ['长期闲置起始时间', '闲置时间'] },
   { key: 'idleStage', label: '是否阶段性闲置', group: 'usage', type: 'enum', width: 130, options: ['是', '否'], importAliases: ['是否阶段性闲置'] },
+  { key: 'idleStageStart', label: '阶段性闲置起始时间', group: 'usage', type: 'text', width: 160, importAliases: ['阶段性闲置起始时间', '闲置时间'] },
   { key: 'rentedOut', label: '是否出租出借', group: 'usage', type: 'enum', width: 120, options: ['是', '否', '出租', '出借'], importAliases: ['是否出租出借'] },
-  { key: 'rentTerm', label: '出租出借期限', group: 'usage', type: 'text', width: 220, importAliases: ['出租出借期限'] },
+  { key: 'rentParty', label: '出租出借单位（个人）', group: 'usage', type: 'text', width: 200, importAliases: ['出租出借单位（个人）', '出租出借单位(个人)'] },
+  { key: 'rentTerm', label: '出租出借期限', group: 'usage', type: 'text', width: 220, importAliases: ['出租出借期限', '出租出借截止期限'] },
   { key: 'rentIncome', label: '出租收益（元）', group: 'usage', type: 'number', width: 130, unit: '元', importAliases: ['出租收益'] },
   { key: 'leasedIn', label: '是否租入借入', group: 'usage', type: 'enum', width: 120, options: ['是', '否', '借入', '租入'], importAliases: ['是否租入借入'] },
-  { key: 'leaseTerm', label: '租入借入期限', group: 'usage', type: 'text', width: 200, importAliases: ['租入借入期限'] },
+  { key: 'leaseParty', label: '租入借入单位（个人）', group: 'usage', type: 'text', width: 200, importAliases: ['租入借入单位（个人）', '租入借入单位(个人)'] },
+  { key: 'leaseTerm', label: '租入借入期限', group: 'usage', type: 'text', width: 200, importAliases: ['租入借入期限', '租入借入截止期限'] },
   { key: 'leaseRent', label: '租入租金（元）', group: 'usage', type: 'number', width: 130, unit: '元', importAliases: ['租入租金'] },
   { key: 'historicalIssue', label: '是否历史遗留问题', group: 'usage', type: 'enum', width: 140, options: ['是', '否'], importAliases: ['是否历史遗留问题', '历史遗留问题', '历史遗留'] },
-  { key: 'remark', label: '备注', group: 'usage', type: 'textarea', width: 220, importAliases: ['备注'] },
+  { key: 'mixedUse', label: '是否混合使用', group: 'usage', type: 'enum', width: 140, options: ['是', '否'], importAliases: ['是否混合使用', '混合使用'] },
+  { key: 'remark', label: '备注', group: 'usage', type: 'textarea', width: 220, maxLength: 2000, importAliases: ['备注'] },
 
   // ---------- 地图标注 ----------
   { key: 'lng', label: '经度', group: 'geo', type: 'number', width: 120, importAliases: ['经度', 'lng', 'longitude'] },
@@ -176,7 +182,9 @@ function coerce(key, value) {
     default: {
       if (value == null) return null;
       const s = typeof value === 'string' ? value.trim() : String(value);
-      return s === '' ? null : s;
+      if (s === '') return null;
+      // 字段自带的字数上限（如备注 2000 字）：与数据库列上限取较小值，前端 maxlength 同源
+      return f.maxLength && s.length > f.maxLength ? s.slice(0, f.maxLength) : s;
     }
   }
 }

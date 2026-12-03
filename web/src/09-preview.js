@@ -106,7 +106,7 @@ const PreviewPage = {
   assets: [],
   kw: '',
   cat: 'all',
-  status: '',
+  status: [],       // 当前使用状态：同一字段可复选，空数组 = 全部
   hasTitle: '',
   hoverId: null,
   tipTimer: null,
@@ -124,6 +124,7 @@ const PreviewPage = {
     this.markers = Geo.destroyLayer(this.markers);
     this.polygons = Geo.destroyLayer(this.polygons);
     this.map = Geo.destroyMap(this.map);
+    this._stSel = null;
     this.rootEl = null;
   },
 
@@ -144,7 +145,7 @@ const PreviewPage = {
           </div>
           <div class="chips" id="pv-cats"></div>
           <div style="display:flex;gap:6px;margin-top:8px">
-            <select class="inp" id="pv-st" style="flex:1"></select>
+            <div id="pv-st" style="flex:1;min-width:0"></div>
             <select class="inp" id="pv-ti" style="flex:1"></select>
           </div>
         </div>
@@ -176,6 +177,7 @@ const PreviewPage = {
       </div>
     </div>`);
     root.appendChild(page);
+    setupAssetSidePanel(page, 'preview');
 
     const kw = $('#pv-kw', page);
     let t;
@@ -186,14 +188,13 @@ const PreviewPage = {
     on($('#pv-fit', page), 'click', () => self.fitAll());
     bindMapTypeSeg(page, 'pv-maptype', () => self.map);
     on($('#pv-reset', page), 'click', () => {
-      kw.value = ''; self.kw = ''; self.cat = 'all'; self.status = ''; self.hasTitle = '';
+      kw.value = ''; self.kw = ''; self.cat = 'all'; self.status = []; self.hasTitle = '';
       $$('#pv-cats .chip', page).forEach((c) => c.classList.toggle('on', c.dataset.f === 'all'));
-      $('#pv-st', page).value = '';
+      if (self._stSel) self._stSel.set([], true);
       $('#pv-ti', page).value = '';
       self.renderList();
       self.fitAll();
     });
-    on($('#pv-st', page), 'change', function () { self.status = this.value; self.renderList(); });
     on($('#pv-ti', page), 'change', function () { self.hasTitle = this.value; self.renderList(); });
     on($('#pv-stage', page), 'mouseleave', () => self.hideTip());
     on($('#pv-stage', page), 'mousemove', (e) => self.onStageMove(e));
@@ -222,9 +223,10 @@ const PreviewPage = {
   async loadImages() {
     this.imgMap = {};
     try {
-      const ids = this.assets.filter((a) => this.isMarked(a)).map((a) => a.id);
-      if (!ids.length) return;
-      const r = await API.getQ('/api/images', { ids: ids.join(',') });
+      if (!this.assets.some((a) => this.isMarked(a))) return;
+      // 不再把上千个资产 ID 拼进 URL（会触发 431 / 拖慢请求）：
+      // 后端按可见范围 + marked=yes 直接返回图片索引，前端按需取用。
+      const r = await API.getQ('/api/images', { marked: 'yes' });
       this.imgMap = (r && r.map) || {};
     } catch (e) { /* 图片取不到不影响点位与列表 */ }
   },
@@ -234,7 +236,7 @@ const PreviewPage = {
     return this.assets.filter((a) => {
       if (!this.isMarked(a)) return false;
       if (this.cat !== 'all' && (a.category || '未填写') !== this.cat) return false;
-      if (this.status && (a.useStatus || '') !== this.status) return false;
+      if (this.status.length && this.status.indexOf(a.useStatus || '') < 0) return false;
       if (this.hasTitle && (a.hasTitle || '') !== this.hasTitle) return false;
       if (kw && ![a.name, a.location, a.useUnit, a.assetNo, a.unit].join(' ').toLowerCase().includes(kw)) return false;
       return true;
@@ -263,6 +265,37 @@ const PreviewPage = {
     }
 
     const opts = ((Session.options || {}).fields || []);
+
+    // 「当前使用状态」候选项来自当前单位已加载的资产，切换单位 / 刷新后立即同步；
+    // 采用多选组件，同一字段可同时勾选出租、出借等。
+    const order = (opts.find((x) => x.key === 'useStatus') || {}).options || [];
+    const states = [...new Set(this.assets.map((a) => String(a.useStatus || '').trim()).filter(Boolean))];
+    states.sort((a, b) => {
+      const ia = order.indexOf(a), ib = order.indexOf(b);
+      if (ia >= 0 && ib >= 0) return ia - ib;
+      if (ia >= 0) return -1;
+      if (ib >= 0) return 1;
+      return a.localeCompare(b, 'zh-CN');
+    });
+    const holder = $('#pv-st', this.rootEl);
+    if (holder) {
+      if (!this._stSel || !holder.contains(this._stSel.el)) {
+        clear(holder);
+        const comp = multiSelect({
+          options: states,
+          selected: this.status.filter((v) => states.indexOf(v) >= 0),
+          label: '状态',
+          onChange: (vals) => { this.status = vals; this.renderList(); },
+        });
+        comp.el.style.width = '100%';
+        holder.appendChild(comp.el);
+        this._stSel = comp;
+      } else {
+        this._stSel.setOptions(states, true);
+        this.status = this._stSel.value();
+      }
+    }
+
     const fillSel = (id, key, state) => {
       const sel = $('#' + id, this.rootEl);
       if (!sel || sel.options.length) return;
@@ -271,7 +304,6 @@ const PreviewPage = {
       (f.options || []).forEach((o) => sel.appendChild(h(`<option value="${esc(o)}">${esc(o)}</option>`)));
       sel.value = state;
     };
-    fillSel('pv-st', 'useStatus', this.status);
     fillSel('pv-ti', 'hasTitle', this.hasTitle);
   },
 
@@ -285,8 +317,10 @@ const PreviewPage = {
     if (!list.length) {
       box.appendChild(h('<div class="empty" style="padding:24px">没有匹配的已标注资产</div>'));
     }
-    list.forEach((a) => {
-      const it = h(`<div class="it done ${this.hoverId === a.id ? 'on' : ''}" data-id="${a.id}">
+    // 一次性拼 HTML + 事件委托：1600+ 条时不再逐条 createElement / 绑 3 个监听器。
+    // 与地图页一致只渲染前 500 条，其余用搜索缩小范围查看。
+    const shown = list.slice(0, 500);
+    box.innerHTML = shown.map((a) => `<div class="it done ${this.hoverId === a.id ? 'on' : ''}" data-id="${a.id}">
         <div class="pin" style="color:${PROP_COLOR[propertyKind(a)]}">◉</div>
         <div style="min-width:0;flex:1">
           <div class="nm ellip">${esc(a.name || '未命名资产')}</div>
@@ -297,12 +331,27 @@ const PreviewPage = {
             <span class="tag n" style="margin-left:4px">${esc(fmt.area(a.area))} ㎡</span>
           </div>
         </div>
-      </div>`);
-      on(it, 'mouseenter', () => this.showTip(a, true));
-      on(it, 'mouseleave', () => this.hideTip());
-      on(it, 'click', () => this.focus(a.id));
-      box.appendChild(it);
-    });
+      </div>`).join('')
+      + (list.length > shown.length
+        ? `<div class="empty" style="padding:12px">仅显示前 ${shown.length} 条（共 ${list.length} 条），请用搜索缩小范围</div>` : '');
+    const byId = new Map(shown.map((a) => [a.id, a]));
+    // 用属性赋值而非 addEventListener，避免筛选重绘时监听器累积
+    box.onmouseover = (e) => {
+      const it = e.target && e.target.closest && e.target.closest('.it[data-id]');
+      if (!it || !byId.has(it.dataset.id)) return;
+      if (this.hoverId === it.dataset.id) return;
+      this.showTip(byId.get(it.dataset.id), true);
+    };
+    box.onmouseout = (e) => {
+      const it = e.target && e.target.closest && e.target.closest('.it[data-id]');
+      if (!it || (e.relatedTarget && it.contains(e.relatedTarget))) return;
+      this.hideTip();
+    };
+    box.onclick = (e) => {
+      const it = e.target && e.target.closest && e.target.closest('.it[data-id]');
+      if (!it || !byId.has(it.dataset.id)) return;
+      this.focus(it.dataset.id);
+    };
 
     const st = $('#pv-stat', this.rootEl);
     if (st) {
@@ -589,7 +638,7 @@ const PreviewPage = {
     const near = this.coLocated(a);
     const nearTip = near ? `<div class="ft" style="border-top:none;padding-top:2px">该位置另有 <b>${near}</b> 处资产，可在左侧列表逐条查看</div>` : '';
 
-    // 缩略图：取已上传图片（最多 3 张），按 正面 / 侧面 / 室内 的顺序展示
+    // 缩略图：浮卡只展示 3 张（上传上限是 9 张），按标签优先级排序
     const thumbs = Img.thumbRow(a.id, this.imgMap && this.imgMap[a.id]);
 
     tip.innerHTML = `<div class="tt">${esc(a.name || '未命名资产')}</div>`

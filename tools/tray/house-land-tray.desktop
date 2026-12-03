@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=房产土地信息系统托盘
+Name[en_US]=House Land System Tray
+Comment=系统托盘：停止/开启、关闭、重启
+Exec=/bin/bash /opt/house-land-system/tools/tray/start-tray.sh
+Icon=/opt/house-land-system/tools/tray/icon.png
+Terminal=false
+NoDisplay=true
+X-GNOME-Autostart-enabled=true
+X-GNOME-Autostart-Delay=10
+X-DBUS-Autostart=true

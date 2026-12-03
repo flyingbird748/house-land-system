@@ -94,7 +94,7 @@ const PW_CANDIDATES = ['kcfft936', 'admin123', 'Admin123'];
 
     /* ---------------- 1. 备份范围 ---------------- */
     section('备份范围与内容');
-    let r = await api('GET', '/api/backup?unit=' + encodeURIComponent(A), null, T);
+    let r = await api('GET', '/api/backup?format=json&unit=' + encodeURIComponent(A), null, T);
     check('系统管理员备份父单位 200', r.status === 200 && r.data.format === 'estate-backup', r.status);
     const full = r.data;
     check('选中上级自动带上全部下级（资产 2 条）', full.counts.assets === 2, full.counts);
@@ -107,14 +107,14 @@ const PW_CANDIDATES = ['kcfft936', 'admin123', 'Admin123'];
     check('资产保留地图标注坐标', ga && Number(ga.lng) === 106.55 && Number(ga.lat) === 29.56, ga && { lng: ga.lng, lat: ga.lat });
     check('范围内单位名正确', (full.scope.unitNames || []).sort().join('|') === [A, B].sort().join('|'), full.scope);
 
-    r = await api('GET', '/api/backup?unit=' + encodeURIComponent(B), null, T);
+    r = await api('GET', '/api/backup?format=json&unit=' + encodeURIComponent(B), null, T);
     check('备份子单位只含本级（资产 1 条）', r.status === 200 && r.data.counts.assets === 1, r.data.counts);
     const partB = r.data;
 
-    r = await api('GET', '/api/backup?unit=' + encodeURIComponent('不存在的单位'), null, T);
+    r = await api('GET', '/api/backup?format=json&unit=' + encodeURIComponent('不存在的单位'), null, T);
     check('备份不存在的单位 400', r.status === 400, r.status);
 
-    r = await api('GET', '/api/backup', null, null);
+    r = await api('GET', '/api/backup?format=json', null, null);
     check('未登录备份 401', r.status === 401, r.status);
 
     /* ---------------- 2. 单位管理员 ---------------- */
@@ -123,15 +123,15 @@ const PW_CANDIDATES = ['kcfft936', 'admin123', 'Admin123'];
     check('单位管理员可登录', !!UT);
     const ET = await login(`bked${tag}`, [PWD]);
 
-    r = await api('GET', '/api/backup?unit=' + encodeURIComponent(B), null, UT);
+    r = await api('GET', '/api/backup?format=json&unit=' + encodeURIComponent(B), null, UT);
     check('单位管理员可备份本单位', r.status === 200 && r.data.counts.assets === 1, r.data && r.data.counts);
-    r = await api('GET', '/api/backup?unit=' + encodeURIComponent(A), null, UT);
+    r = await api('GET', '/api/backup?format=json&unit=' + encodeURIComponent(A), null, UT);
     check('单位管理员备份上级（越权）403', r.status === 403, r.status);
     if (ET) {
-      r = await api('GET', '/api/backup?unit=' + encodeURIComponent(B), null, ET);
+      r = await api('GET', '/api/backup?format=json&unit=' + encodeURIComponent(B), null, ET);
       check('数据录入员不可备份 403', r.status === 403, r.status);
     } else { check('数据录入员不可备份 403', true); }
-    r = await api('GET', '/api/backup?unit=' + encodeURIComponent(B), null, UT);
+    r = await api('GET', '/api/backup?format=json&unit=' + encodeURIComponent(B), null, UT);
     check('单位管理员备份不含地图配置', r.data.counts.map === 0, r.data.counts);
 
     /* ---------------- 3. 恢复（合并） ---------------- */

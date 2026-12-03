@@ -3,14 +3,32 @@
  *  form —— 资产新增 / 编辑 / 详情
  * ============================================================ */
 
-const AssetForm = {
-  create(done) { this.open(null, done); },
-  edit(asset, done) { this.open(asset, done); },
+/**
+ * 房龄（年）：按「取得日期」到今天满多少个整年，与后端 time.ageFromDate 同口径。
+ * 仅用于表单即时展示（改取得日期时房龄框马上跟着变）；保存后由服务端统一重算并覆盖，
+ * 因此这里算得准不准都不影响落库结果。
+ */
+function calcAgeFromDate(dateStr) {
+  if (!dateStr) return '';
+  const m = String(dateStr).trim().match(/^(\d{4})[-\/.](\d{1,2})[-\/.](\d{1,2})/);
+  if (!m) return '';
+  const y = Number(m[1]), mo = Number(m[2]), d = Number(m[3]);
+  if (y < 1900 || y > 2200 || mo < 1 || mo > 12 || d < 1 || d > 31) return '';
+  const now = new Date();
+  let years = now.getFullYear() - y;
+  const tm = now.getMonth() + 1, td = now.getDate();
+  if (tm < mo || (tm === mo && td < d)) years -= 1; // 未满整年
+  return String(years < 0 ? 0 : years);
+}
 
-  open(asset, done) {
+const AssetForm = {
+  create(done, onClose) { this.open(null, done, onClose); },
+  edit(asset, done, onClose) { this.open(asset, done, onClose); },
+
+  open(asset, done, onClose) {
     const isNew = !asset;
     // 下级单位只读：编辑入口只对本单位（或系统管理员）开放
-    if (!isNew && !Session.canWriteAsset(asset)) { this.view(asset); return; }
+    if (!isNew && !Session.canWriteAsset(asset)) { this.view(asset, onClose); return; }
     const opts = Session.options || { fields: [], groups: [] };
     const fields = opts.fields;
     const groups = opts.groups;
@@ -46,7 +64,8 @@ const AssetForm = {
           if (val && list.indexOf(String(val)) < 0) list.push(String(val));
           list.forEach((o) => input.appendChild(h(`<option value="${esc(o)}" ${String(val) === String(o) ? 'selected' : ''}>${esc(o)}</option>`)));
         } else if (f.type === 'textarea') {
-          input = h('<textarea class="ta"></textarea>');
+          input = h('<textarea class="ta"' + (f.maxLength ? ` maxlength="${Number(f.maxLength)}"` : '') + '></textarea>');
+          if (f.maxLength) input.title = `最多 ${Number(f.maxLength)} 字`;
           input.value = val == null ? '' : val;
         } else if (f.type === 'date') {
           input = h('<input class="inp" type="date">');
@@ -60,6 +79,13 @@ const AssetForm = {
         }
         input.dataset.k = f.key;
         input.classList.add('fd');
+        // 房龄（年）：由「取得日期」按当前时间自动计算，只读、随年份自动更新
+        if (f.key === 'age') {
+          input.readOnly = true;
+          input.classList.add('fd-ro');
+          input.title = '根据「取得日期」按当前时间自动计算，随年份自动更新，无需填写';
+          input.placeholder = '自动计算';
+        }
         box.appendChild(input);
         grid.appendChild(box);
       });
@@ -91,7 +117,20 @@ const AssetForm = {
       $$('.pane', panes).forEach((p) => { p.style.display = p.dataset.g === t.dataset.g ? '' : 'none'; });
     }));
 
-    // 房产图片：在编辑界面上传（最多 3 张 / 单张 ≤ 2MB），详见 Img 模块
+    // 房龄随「取得日期」实时联动：只在填了取得日期时覆盖房龄框（无取得日期时
+    // 保留库里原有房龄兜底，不误清空历史数据）。保存后服务端会统一重算落库。
+    const dateFd = $$('.fd', panes).find((i) => i.dataset.k === 'acquireDate');
+    const ageFd = $$('.fd', panes).find((i) => i.dataset.k === 'age');
+    if (dateFd && ageFd) {
+      const syncAge = () => {
+        if (String(dateFd.value || '').trim()) ageFd.value = calcAgeFromDate(dateFd.value);
+      };
+      on(dateFd, 'input', syncAge);
+      on(dateFd, 'change', syncAge);
+      syncAge(); // 打开表单时先按当前时间刷新一次（打开后房龄逐年自动更新）
+    }
+
+    // 房产图片：在编辑界面上传（最多 9 张 / 单张 ≤ 2MB），详见 Img 模块
     const imgBox = h('<div class="img-box"></div>');
     body.appendChild(imgBox);
     if (isNew) {
@@ -100,7 +139,12 @@ const AssetForm = {
       Img.gallery(imgBox, asset.id, [], null); // 先出骨架，图片异步到位后重画
       const refresh = (imgs) => Img.gallery(imgBox, asset.id, imgs, refresh);
       API.get('/api/assets/' + asset.id + '/images')
-        .then((r) => refresh(r.images || []))
+        .then((r) => {
+          // 上限与标签以后端为唯一来源，前端常量只是首帧兜底
+          if (r.max) Img.MAX_COUNT = r.max;
+          if (Array.isArray(r.labels) && r.labels.length) Img.LABELS = r.labels.slice();
+          refresh(r.images || []);
+        })
         .catch(() => {});
     }
 
@@ -146,6 +190,7 @@ const AssetForm = {
       bodyNode: body,
       buttons,
       maskClose: false,
+      onClose,
     });
     $('.dlg-b', dlg.mask).appendChild(errBox);
 
@@ -173,6 +218,12 @@ const AssetForm = {
         return null;
       }
       try {
+        // 下级单位修改四项关键字段：先上传要件并提交审批，不直接改库。
+        // 审批通过前台账仍显示原值；上级单位管理员 / 系统管理员在「数据变化」中审批。
+        if (!isNew && !Session.isSysAdmin() && Approval.submitUpdate(asset, data, () => { done && done(); })) {
+          close();
+          return null;
+        }
         const r = isNew ? await API.post('/api/assets', data) : await API.put('/api/assets/' + asset.id, data);
         toast(isNew ? '已创建资产' : '已保存修改', 'ok');
         if (closeAfter) close();
@@ -195,7 +246,11 @@ const AssetForm = {
     body.appendChild(imgBox);
     Img.gallery(imgBox, asset.id, [], null, { readonly: true });
     API.get('/api/assets/' + asset.id + '/images')
-      .then((r) => Img.gallery(imgBox, asset.id, r.images || [], null, { readonly: true }))
+      .then((r) => {
+        if (r.max) Img.MAX_COUNT = r.max;
+        if (Array.isArray(r.labels) && r.labels.length) Img.LABELS = r.labels.slice();
+        Img.gallery(imgBox, asset.id, r.images || [], null, { readonly: true });
+      })
       .catch(() => {});
 
     opts.groups.forEach((g) => {

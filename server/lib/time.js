@@ -73,6 +73,32 @@ function toSqlDate(v) {
   return d.getFullYear() + '-' + PAD(d.getMonth() + 1) + '-' + PAD(d.getDate());
 }
 
+/**
+ * 房龄（年）：按「取得日期」到今天满多少个整年，随当前时间自动增长。
+ * 规则：满一整年才 +1（与 TIMESTAMPDIFF(YEAR, acquire_date, CURDATE()) 口径一致）；
+ *       未来日期返回 0；无日期 / 无法解析返回 null（由调用方决定兜底）。
+ * 只取年月日，忽略时分秒；严格本地时区，不用 UTC 切片。
+ */
+function ageFromDate(dateValue, now) {
+  if (dateValue === null || dateValue === undefined || dateValue === '') return null;
+  const s = String(dateValue).trim();
+  const m = s.match(/^(\d{4})[-\/.年](\d{1,2})[-\/.月](\d{1,2})/);
+  if (!m) return null;
+  const y = Number(m[1]);
+  const mo = Number(m[2]);
+  const d = Number(m[3]);
+  if (!Number.isFinite(y) || y < 1900 || y > 2200) return null;
+  if (!Number.isFinite(mo) || mo < 1 || mo > 12) return null;
+  if (!Number.isFinite(d) || d < 1 || d > 31) return null;
+  const today = now instanceof Date ? now : new Date();
+  let years = today.getFullYear() - y;
+  const tm = today.getMonth() + 1;
+  const td = today.getDate();
+  if (tm < mo || (tm === mo && td < d)) years -= 1; // 未满整年
+  if (years < 0) return 0; // 未来取得日期
+  return years;
+}
+
 /** 当前时间的本地 ISO 串（写业务字段用） */
 function nowIso() {
   return toLocalIso(new Date());
@@ -96,4 +122,7 @@ module.exports = {
   nowIso,
   nowSql,
   todayDate,
+  ageFromDate,
+  // 兼容旧调用方（如历史回归脚本）：语义已改为按取得日期，不再按投入使用日期
+  ageFromUseDate: ageFromDate,
 };

@@ -11,6 +11,7 @@ const fs = require('fs');
 const path = require('path');
 
 const dbcfg = require('../server/lib/mysql.js');
+const { ensureAssetColumns } = require('./ensure-columns.js');
 
 const ROOT = path.join(__dirname, '..');
 const SCHEMA = path.join(ROOT, 'tools', 'sql', 'schema.sql');
@@ -75,6 +76,10 @@ async function main() {
     }
   }
   console.log(`建表完成：共执行 ${n} 条语句`);
+
+  // 老库升级：CREATE TABLE IF NOT EXISTS 不会给已有表加列，这里幂等补齐新增字段与备注长度
+  console.log('\n检查表结构升级...');
+  await ensureAssetColumns(conn, { log: console.log });
 
   const [tables] = await conn.query(
     'SELECT TABLE_NAME t, TABLE_ROWS r FROM information_schema.TABLES WHERE TABLE_SCHEMA = ? ORDER BY TABLE_NAME',

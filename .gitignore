@@ -29,3 +29,11 @@ lib.pre-mysql/
 
 # ---------------- 打包 staging（含 node_modules / node.exe，体积大，不入库） ----------------
 packaging/win/stage/
+
+# ---------------- 本地诊断 / 打包二进制依赖（体积大，不入库） ----------------
+_diag_uos/
+packaging/deb/
+packaging/win/vc_redist.x64.exe
+
+# ---------------- 文档生成用的临时参考目录（产物 xlsx 已入库） ----------------
+docs/.*.ref/

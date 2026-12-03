@@ -278,6 +278,97 @@ function toTMapStyles(TMap, styles) {
 
 /* ------------------------------ 适配器：天地图 JS API 4.0 ------------------------------ */
 
+/**
+ * 把天地图 SDK 生成的瓦片地址改写到同源后端代理。
+ *
+ * 天地图把应用分成「浏览器端 / 服务端」两类密钥：服务端密钥（地理编码、
+ * 行政区划等后台接口用的那种）不允许浏览器直接请求瓦片，带浏览器 UA 时
+ * 返回 403「权限类型错误」的 JSON，浏览器又会用 ORB 拦掉这个非图片响应，
+ * 最终地图整片空白。由后端转发瓦片即可正常取到图片，且密钥不下发到瓦片
+ * URL 里，更安全。
+ *
+ * SDK 会在 T.w.*() 的返回值后面继续拼接 TILECOL/TILEROW/TILEMATRIX，
+ * 所以改写后的前缀必须以 & 结尾。仅匹配瓦片域名，其余地址原样返回。
+ */
+function patchTiandituTiles() {
+  const T = window.T;
+  if (!T || !T.w || T.__wbTileProxied) return;
+  T.__wbTileProxied = true;
+  const base = (typeof API !== 'undefined' && API.base) ? API.base : '';
+  const re = /^(https?:\/\/t[0-7]\.tianditu\.(?:gov\.cn|com)\/[^?]+)\?/;
+  Object.keys(T.w).forEach((k) => {
+    if (typeof T.w[k] !== 'function') return;
+    const orig = T.w[k];
+    T.w[k] = function () {
+      const raw = orig.apply(this, arguments);
+      if (typeof raw !== 'string') return raw;
+      const m = re.exec(raw);
+      if (!m) return raw;
+      return base + '/api/map/tile?p=' + encodeURIComponent(m[1]) + '&';
+    };
+  });
+}
+
+/**
+ * 修复天地图 JS API 4.0 在 Firefox 下「滚轮不能缩放」。
+ *
+ * 同一浏览器里腾讯地图（TMap GL）滚轮正常，说明不是页面 CSS / 事件拦截，
+ * 而是天地图 SDK 自身的问题：它把滚轮像素系数写成
+ *   _wheelPxFactor: T.oQ.chrome ? 2 : T.oQ.gecko ? window.PQ : 1
+ * 但 SDK 从未给 window.PQ 赋值，Firefox 上它是 undefined；滚轮事件为像素
+ * 模式（deltaMode = 0，触控板 / 平滑滚动）时 -deltaY/undefined = NaN，
+ * 而 SDK 的 GW() 会把层级四舍五入，NaN 一路传下去导致缩放量算不出来，
+ * 滚轮完全没反应。Chrome / Edge 走前两个分支，所以不受影响。
+ * 另外 SDK 的滚轮处理会 stopPropagation，兜底必须挂在捕获阶段才收得到事件。
+ *
+ * 处理（只在 Gecko 内核启用，Chrome / Edge 的代码路径完全不变）：
+ *   Gecko 上先解绑 SDK 自带的滚轮处理，再在捕获阶段由我们统一接管
+ *   wheel → setZoom。这样既绕开 NaN / 层级取整阈值，也避免 SDK 延迟缩放与
+ *   兜底叠加造成「一次滚轮跳两级」。同时把 _wheelPxFactor 补成
+ *   devicePixelRatio：万一解绑失败、SDK 仍在监听，也不会再算出 NaN。
+ */
+function ensureTiandituWheelZoom(T, map, divId) {
+  const isGecko = !!(T && T.oQ && T.oQ.gecko) || /firefox/i.test(navigator.userAgent || '');
+  if (!isGecko) return;
+
+  // ① 修正 SDK 的滚轮像素系数（混淆字段可能随 SDK 版本改名，失败也无妨）
+  try {
+    if (T && T.oq && !Number.isFinite(T.oq._wheelPxFactor)) {
+      T.oq._wheelPxFactor = window.devicePixelRatio || 1;
+    }
+  } catch (e) { /* 忽略 */ }
+
+  // ② 解绑 SDK 自带滚轮缩放，避免与下面的接管逻辑叠加导致「一次滚轮跳两级」
+  try { map.disableScrollWheelZoom(); } catch (e) { /* 忽略 */ }
+
+  // ③ 捕获阶段统一接管：按滚轮格数改层级，短节流合并连续滚动
+  const el = document.getElementById(divId);
+  if (!el || !el.addEventListener) return;
+
+  let pending = 0;
+  let checking = false;
+  el.addEventListener('wheel', (e) => {
+    const d = e.deltaY || e.deltaX || 0;
+    if (!Number.isFinite(d) || d === 0) return;
+    const unit = e.deltaMode === 1 ? 3 : (e.deltaMode === 2 ? 1 : 120);
+    pending += -d / unit;                    // 向上滚 = 放大
+    if (e.cancelable) e.preventDefault();    // 避免 Firefox 连带滚动页面
+    if (checking) return;
+    checking = true;
+    setTimeout(() => {
+      checking = false;
+      let steps = Math.trunc(pending) || (pending > 0 ? 1 : -1);
+      pending = 0;
+      steps = Math.max(-3, Math.min(3, steps));
+      let zoom;
+      try { zoom = map.getZoom(); } catch (err) { return; }
+      if (!Number.isFinite(zoom)) return;
+      const z = Math.max(1, Math.min(20, zoom + steps));
+      if (z !== zoom) { try { map.setZoom(z); } catch (err) { /* 忽略 */ } }
+    }, 120);
+  }, { passive: false, capture: true });
+}
+
 const TiandituAdapter = {
   global: 'T',
   needKey: true,
@@ -297,11 +388,15 @@ const TiandituAdapter = {
 
   createMap(divId, view) {
     const T = window.T;
+    // SDK 已加载完成后再把瓦片地址改写到后端代理（T.w 此时才存在）
+    try { patchTiandituTiles(); } catch (e) { /* 改写失败则退回直连 */ }
     // 经纬度直投，避免再做一次投影换算
     const map = new T.Map(divId, { projection: 'EPSG:4326' });
     const c = this.toMap(view.lat, view.lng);
     map.centerAndZoom(new T.LngLat(c.lng, c.lat), view.zoom);
     try { map.enableScrollWheelZoom(); } catch (e) { /* 忽略 */ }
+    // Firefox 下天地图 SDK 的滚轮缩放会失效，见 ensureTiandituWheelZoom 注释
+    try { ensureTiandituWheelZoom(T, map, divId); } catch (e) { /* 忽略 */ }
     return map;
   },
   setCenter(map, lat, lng) {
@@ -340,7 +435,13 @@ const TiandituAdapter = {
   getZoom(map) { return map.getZoom(); },
   project(map, lat, lng) {
     const c = this.toMap(lat, lng);
-    const p = map.lngLatToContainer(new window.T.LngLat(c.lng, c.lat));
+    const ll = new window.T.LngLat(c.lng, c.lat);
+    // 天地图坐标转换方法名为 lngLatToContainerPoint（相对容器视口像素，命中检测要这个）；
+    // 个别封装/旧版本可能只暴露 lngLatToLayerPoint（相对图层，含平移偏移），作为兜底。
+    const m = typeof map.lngLatToContainerPoint === 'function' ? 'lngLatToContainerPoint'
+      : (typeof map.lngLatToLayerPoint === 'function' ? 'lngLatToLayerPoint' : null);
+    if (!m) return null;
+    const p = map[m](ll);
     if (!p) return null;
     const x = typeof p.getX === 'function' ? p.getX() : p.x;
     const y = typeof p.getY === 'function' ? p.getY() : p.y;
@@ -449,13 +550,17 @@ function tdOverlayLayer(map, kind, style) {
         if (!keep.has(id)) { try { map.removeOverLay(it.obj); } catch (e) { /* 忽略 */ } items.delete(id); }
       });
       (list || []).forEach((g) => {
-        const sig = JSON.stringify([g.styleId, g.position || g.paths]);
+        // 必须取 self.styles（setStyles 更新后的当前配色），不能用创建图层时
+        // 的闭包 style：否则 Geo.setStyles() 永远不生效，点位全是默认蓝色。
+        const st = self.styles || {};
+        const curStyle = st[g.styleId] || {};
+        const sig = JSON.stringify([g.styleId, g.position || g.paths, curStyle.src || '', curStyle.width || 0]);
         const cur = items.get(g.id);
         if (cur && cur.sig === sig) return;
         if (cur) { try { map.removeOverLay(cur.obj); } catch (e) { /* 忽略 */ } items.delete(g.id); }
         let obj = null;
         try {
-          obj = kind === 'marker' ? tdMarker(map, g, style) : tdPath(map, g, kind, style);
+          obj = kind === 'marker' ? tdMarker(map, g, st) : tdPath(map, g, kind, st);
         } catch (e) { console.error(e); return; }
         if (!obj) return;
         (handlers.click || []).forEach((fn) => {
@@ -550,6 +655,7 @@ async function serverSuggest(keyword, n) {
   }
 }
 
+/* offline 适配器在 00b-offline.js 里定义（本文件之后拼接），运行时再注册 */
 const GeoAdapters = { tmap: TMapAdapter, tianditu: TiandituAdapter };
 
 /* ------------------------------ 统一入口 ------------------------------ */
@@ -575,12 +681,36 @@ const Geo = {
       const r = await API.get('/api/map/config');
       cfg = r && r.map;
     } catch (e) { cfg = null; }
-    if (!cfg) cfg = { provider: 'tmap', key: '', hasKey: false, center: Object.assign({}, DEFAULT_VIEW) };
+    if (!cfg) cfg = {
+      provider: 'tmap', key: '', hasKey: false,
+      center: Object.assign({}, DEFAULT_VIEW),
+      offline: { available: false, auto: true, region: '重庆市' },
+    };
     if (!cfg.center) cfg.center = Object.assign({}, DEFAULT_VIEW);
+    if (!cfg.offline) cfg.offline = { available: false, auto: true, region: '重庆市' };
     // 兼容早期版本写在本地的腾讯地图 key
     if (!cfg.key && cfg.provider === 'tmap') {
       const local = (localStorage.getItem('tmapKey') || '').trim();
       if (local) { cfg.key = local; cfg.hasKey = true; }
+    }
+    // 上次已从在线 SDK 降级过：本次直接走离线，免去每次都等超时。
+    // 管理员在设置页主动切换服务商会调用 resetFallback() 清掉这个标记。
+    let preferOffline = false;
+    try { preferOffline = localStorage.getItem('geoPreferOffline') === '1'; } catch (e) { /* 忽略 */ }
+    if (preferOffline && cfg.offline.available && cfg.provider !== 'offline') {
+      cfg.provider = 'offline';
+      cfg.providerName = '离线地图（' + (cfg.offline.region || '重庆市') + '）';
+    }
+    // SDK 加载失败的兜底：服务端探测可能仍判为在线（例如只有浏览器侧被墙），
+    // 此时在前端强制改为离线服务商，页面无需改动即可继续渲染地图。
+    if (this._fallback && cfg.offline.available) {
+      cfg.provider = 'offline';
+      cfg.providerName = '离线地图（' + (cfg.offline.region || '重庆市') + '）';
+      cfg.offlineFallback = true;
+    }
+    if (cfg.offlineFallback && !this._fallbackNotified) {
+      this._fallbackNotified = true;
+      try { toast('在线地图不可用，已自动切换到离线地图（' + (cfg.offline.region || '重庆市') + '）', 'warn', 5000); } catch (e) { /* 忽略 */ }
     }
     this.cfg = cfg;
     this._cfgAt = Date.now();
@@ -588,32 +718,90 @@ const Geo = {
   },
 
   provider() { return (this.cfg && this.cfg.provider) || 'tmap'; },
-  adapter() { return GeoAdapters[this.provider()] || TMapAdapter; },
+  adapter() {
+    const p = this.provider();
+    if (p === 'offline' && !GeoAdapters.offline && window.GeoOffline) {
+      GeoAdapters.offline = window.GeoOffline.adapter;
+    }
+    return GeoAdapters[p] || TMapAdapter;
+  },
   center() { return (this.cfg && this.cfg.center) || DEFAULT_VIEW; },
 
   /** 地图是否可用（配置齐全）。不可用时页面会给出引导 */
   async ready() {
     const cfg = await this.config();
     const ad = this.adapter();
+    // 离线服务商不需要密钥，但必须有本地数据包
+    if (ad.offline) {
+      return cfg.offline && cfg.offline.available
+        ? { ok: true }
+        : { ok: false, msg: ad.missingKeyMsg() };
+    }
     if (ad.needKey && !(cfg.key || '').trim()) return { ok: false, msg: ad.missingKeyMsg() };
     if (!ad.needKey && !(cfg.key || '').trim() && !proxyReady()) return { ok: false, msg: ad.missingKeyMsg() };
     return { ok: true };
   },
 
-  /** 加载当前服务商的 SDK（返回全局命名空间，如 window.TMap / window.T） */
+  /** 清除 SDK 加载失败造成的降级记忆（管理员在系统设置里主动切换服务商后调用） */
+  resetFallback() {
+    this._fallback = false;
+    this._fallbackTried = false;
+    this._fallbackNotified = false;
+    this._sdkPromise = null;
+    try { localStorage.removeItem('geoPreferOffline'); } catch (e) { /* 忽略 */ }
+  },
+
+  /**
+   * 在线地图不可用（无密钥 / SDK 加载失败 / 超时）时切到本机离线数据包。
+   * 成功返回 true，调用方直接改用离线适配器；不满足条件返回 false 并交还原始错误。
+   */
+  async _tryOffline(cfg) {
+    if (!(cfg.offline && cfg.offline.available && cfg.offline.auto)) return null;
+    if (this._fallbackTried) return null;
+    this._fallbackTried = true;
+    this._fallback = true;
+    try {
+      const cfg2 = await this.config(true);
+      if (cfg2.provider === 'offline') {
+        try { localStorage.setItem('geoPreferOffline', '1'); } catch (e) { /* 忽略 */ }
+        return await this.sdk(true);
+      }
+    } catch (e) { /* 降级失败，交还原错误 */ }
+    this._fallback = false;
+    return null;
+  },
+
+  /** 加载当前服务商的 SDK（离线服务商不加载任何外部脚本） */
   async sdk(force) {
-    // SDK 已就绪时直接复用：既避免重复加载脚本，也让注入了桩件的环境无需真实密钥
+    // SDK 已就绪时直接复用：既避免重复加载脚本，也让注入了桩件的环境无需真实密钥。
+    // 离线适配器例外 —— 它要继续往下走，检查数据包是否可用。
     if (!force) {
       const known = GeoAdapters[(this.cfg && this.cfg.provider) || 'tmap'] || TMapAdapter;
-      if (window[known.global]) { this._sdkProvider = known.global; return window[known.global]; }
+      if (known.global !== 'GeoOffline' && window[known.global]) {
+        this._sdkProvider = known.global; return window[known.global];
+      }
     }
 
     const cfg = await this.config(force);
     const ad = this.adapter();
     const key = (cfg.key || '').trim();
 
-    if (ad.needKey && !key) { const e = new Error('NO_CONFIG'); e.msg = ad.missingKeyMsg(); throw e; }
-    if (!ad.needKey && !key && !proxyReady()) { const e = new Error('NO_CONFIG'); e.msg = ad.missingKeyMsg(); throw e; }
+    if (ad.noSdk) {
+      if (!(cfg.offline && cfg.offline.available)) {
+        const e = new Error('NO_CONFIG'); e.msg = ad.missingKeyMsg(); throw e;
+      }
+      this._sdkProvider = ad.global;
+      this._sdkPromise = Promise.resolve(window[ad.global]);
+      return this._sdkPromise;
+    }
+
+    if ((ad.needKey && !key) || (!ad.needKey && !key && !proxyReady())) {
+      const e = new Error('NO_CONFIG'); e.msg = ad.missingKeyMsg();
+      // 没有可用密钥也是「在线地图无法加载」的一种：有离线包就直接用它
+      const offline = await this._tryOffline(cfg);
+      if (offline) return offline;
+      throw e;
+    }
 
     const g = ad.global;
     if (this._sdkPromise && this._sdkProvider === ad.global && !force) return this._sdkPromise;
@@ -624,13 +812,27 @@ const Geo = {
 
     this._sdkProvider = ad.global;
     this._sdkPromise = new Promise((resolve, reject) => {
+      let settled = false;
+      let timer = null;
+      const done = (fn, v) => { if (settled) return; settled = true; if (timer) clearTimeout(timer); fn(v); };
       ad.beforeLoad(key);
       const s = document.createElement('script');
       s.src = ad.loadUrl(key, sdkBase);
-      s.onload = () => (window[g] ? resolve(window[g]) : reject(new Error('地图 SDK 已加载但未初始化，请刷新重试')));
-      s.onerror = () => reject(new Error('地图 SDK 加载失败，请检查网络或系统设置里的密钥是否正确'));
+      s.onload = () => (window[g] ? done(resolve, window[g]) : done(reject, new Error('地图 SDK 已加载但未初始化，请刷新重试')));
+      s.onerror = () => done(reject, new Error('地图 SDK 加载失败，请检查网络或系统设置里的密钥是否正确'));
+      // 内网 DNS 黑洞时 script 既不 onload 也不 onerror，必须自己超时。
+      // 有离线包时只等 2.5 秒就降级（局域网客户端常无外网，别让用户干等 9 秒）；
+      // 没有离线包时保留 9 秒，给慢速外网留足机会。
+      const offlineReady = !!(cfg.offline && cfg.offline.available && cfg.offline.auto);
+      timer = setTimeout(() => done(reject, new Error('地图 SDK 加载超时，请检查网络')), offlineReady ? 2500 : 9000);
       document.head.appendChild(s);
-    }).catch((e) => { this._sdkPromise = null; throw e; });
+    }).catch(async (e) => {
+      this._sdkPromise = null;
+      // 在线 SDK 加载失败 / 超时且本机有离线包：直接切到离线适配器，页面无需改动
+      const offline = await this._tryOffline(cfg);
+      if (offline) return offline;
+      throw e;
+    });
 
     return this._sdkPromise;
   },
@@ -721,3 +923,6 @@ const Geo = {
 function geoNotReady(msg) {
   toast(msg || '地图服务未配置', 'err', 5000);
 }
+
+/** 供离线适配器复用坐标换算（离线底图是 GCJ-02，天地图地址解析返回 CGCS2000） */
+window.GeoConvert = { wgs84ToGcj02: wgs84ToGcj02, gcj02ToWgs84: gcj02ToWgs84 };

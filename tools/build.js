@@ -42,10 +42,13 @@ try {
 let html = fs.readFileSync(SHELL, 'utf8');
 html = html.replace('/*__CSS__*/', () => cssText).replace('/*__JS__*/', () => jsText);
 
-fs.writeFileSync(OUT, html, 'utf8');
+// WB_BUILD_OUT 允许把产物写到临时路径（某些环境对已存在文件有写保护，
+// 先写临时文件再由外部命令覆盖即可），默认仍写 web/index.html
+const OUT_ACTUAL = process.env.WB_BUILD_OUT || OUT;
+fs.writeFileSync(OUT_ACTUAL, html, 'utf8');
 
 const kb = (n) => (n / 1024).toFixed(1) + ' KB';
-console.log('构建完成:', OUT);
+console.log('构建完成:', OUT_ACTUAL);
 console.log('  CSS:', css.join(', '), kb(Buffer.byteLength(cssText)));
 console.log('  JS :', js.length, '个文件 ->', kb(Buffer.byteLength(jsText)));
 console.log('  合计:', kb(Buffer.byteLength(html)));

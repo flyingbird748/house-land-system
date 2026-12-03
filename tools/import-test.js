@@ -6,7 +6,8 @@
  *      CRED_FILE=<json> ...                             # 缺省 %TEMP%/bk-cred.json
  *
  * 覆盖：新建单位后导入、下级单位只读、行内单位不可写时回落到导入页指定单位、
- *       仅新增模式与编号冲突、未登记单位提示。全程自建临时单位/账号并清理。
+ *       仅新增模式与编号冲突、未登记单位提示、不同单位允许相同编号、
+ *       跨单位同编号的「确认 / 放弃」闸门。全程自建临时单位/账号并清理。
  */
 const path = require('path');
 const fs = require('fs');
@@ -59,12 +60,15 @@ const mkXlsx = (rows) => buildXlsx({ name: '台账', rows, colWidths: rows[0].ma
   const PWD = 'ZjTmp001';
   const ids = { units: [], users: [], assets: [] };
 
-  const imp = async (headers, rows, unit, mode) => {
+  const imp = async (headers, rows, unit, mode, opts) => {
     const prev = await (await fetch(BASE + '/api/import/preview', {
       method: 'POST', headers, body: JSON.stringify({ content: mkXlsx(rows), fileName: 't.xlsx' }),
     })).json();
+    const body = { token: prev.token, mode: mode || 'upsert', unit: unit || '' };
+    // 默认视为用户已在「跨单位同编号」确认框点了确认；闸门本身单独测
+    if (!opts || opts.confirmed !== false) body.confirmed = true;
     const cm = await (await fetch(BASE + '/api/import/commit', {
-      method: 'POST', headers, body: JSON.stringify({ token: prev.token, mode: mode || 'upsert', unit: unit || '' }),
+      method: 'POST', headers, body: JSON.stringify(body),
     })).json();
     return { prev, cm };
   };
@@ -119,6 +123,43 @@ const mkXlsx = (rows) => buildXlsx({ name: '台账', rows, colWidths: rows[0].ma
       check('导入成功', cm.created === 3 && cm.skipped === 0, cm);
       const nU = (await gj('/api/units')).rows.find((u) => u.name === N);
       if (nU) ids.units.push(nU.id);
+    }
+
+    section('不同单位允许相同资产编号：不跳过，按「单位+编号」更新本单位资产');
+    {
+      const NO = `IT-${tag}-same`;
+      const hdr = ['资产名称', '所属单位', '资产编号', '产权面积'];
+      const r1 = await imp(H, [hdr, ['甲单位资产', P, NO, 100]], '', 'upsert');
+      check('P 单位首次导入为新增', r1.cm.created === 1 && r1.cm.skipped === 0, r1.cm);
+
+      // 确认闸门：库里已有 P 的 NO，向 N 导入同编号时未确认应被拦下且不写库
+      const gateRows = [hdr, ['乙单位资产', N, NO, 200]];
+      const gatePrev = await (await fetch(BASE + '/api/import/preview', {
+        method: 'POST', headers: H, body: JSON.stringify({ content: mkXlsx(gateRows), fileName: 't.xlsx' }),
+      })).json();
+      const gate = await (await fetch(BASE + '/api/import/commit', {
+        method: 'POST', headers: H,
+        body: JSON.stringify({ token: gatePrev.token, mode: 'upsert', unit: '' }),
+      })).json();
+      check('跨单位同编号触发确认闸门', gate.needConfirm === true, gate);
+      check('提示含具体编号与所属单位', (gate.conflicts || []).some((x) => x.no === NO && x.unit === P), gate.conflicts);
+      const beforeGate = (await gj('/api/assets?pageSize=all')).rows || [];
+      check('未确认时不写入任何数据', beforeGate.filter((a) => a.unit === N && String(a.assetNo) === NO).length === 0, gate);
+
+      const r2 = await imp(H, [hdr, ['乙单位资产', N, NO, 200]], '', 'upsert');
+      check('别的单位已有同编号：不跳过，改为在本单位新增', r2.cm.created === 1 && r2.cm.skipped === 0, r2.cm);
+      const r3 = await imp(H, [hdr, ['乙单位资产-改', N, NO, 300]], '', 'upsert', { confirmed: false });
+      check('本单位同编号再次导入为更新', r3.cm.updated === 1 && r3.cm.created === 0, r3.cm);
+      check('本单位已有同编号时不弹窗，直接更新', !r3.cm.needConfirm, r3.cm);
+      const all = (await gj('/api/assets?pageSize=all')).rows || [];
+      const same = all.filter((a) => String(a.assetNo) === NO);
+      check('库中存在两条同编号资产', same.length === 2, same.map((a) => a.unit + '/' + a.assetNo));
+      check('分别属于两个不同单位', new Set(same.map((a) => a.unit)).size === 2, same.map((a) => a.unit));
+      check('P 单位那条未被改动', same.some((a) => a.unit === P && a.name === '甲单位资产'), same.map((a) => a.unit + ':' + a.name));
+      const made = await pj('/api/assets', { name: '手工同编号', unit: C, assetNo: NO });
+      check('手工新增也允许跨单位同编号', !!made.asset, made);
+      const dup = await pj('/api/assets', { name: '本单位重复编号', unit: P, assetNo: NO });
+      check('同一单位内编号仍唯一', !dup.asset, dup);
     }
   } finally {
     section('清理临时数据');

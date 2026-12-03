@@ -35,6 +35,131 @@ function unitOptions(selected, allowEmpty) {
   return out.join('');
 }
 
+/* ------------------------------ 批量新增（Excel 模板） ------------------------------ */
+
+const BATCH_COLS = {
+  users: ['用户名', '姓名（单位简称）', '角色', '所属单位（单位全称）', '初始密码'],
+  units: ['单位全称（必填）', '单位简称（必填）', '上级单位（必填）', '单位代码（非必填）'],
+};
+
+/** 用户 / 单位管理页共用：选模板 → 预览逐行校验 → 确认导入 */
+function batchDialog(kind, done) {
+  const isUser = kind === 'users';
+  const cols = BATCH_COLS[kind];
+  const state = { rows: [], fileName: '', total: 0, valid: 0, headerRow: 1, busy: false };
+  const body = h(`<div>
+    <div class="set-note">
+      按模板填写后选择 Excel 文件（.xlsx / .xls）。列顺序可以不同，系统按表头文字自动识别；表头在前几行也能找到。
+      <b>先预览校验，确认无误再导入</b>，有问题的行会被跳过，不影响其它行。
+      <br>· ${isUser
+        ? '角色可填「系统管理员 / 单位管理员 / 数据录入员 / 只读浏览员」或 admin / unitadmin / editor / viewer；初始密码留空则用 123456。'
+        : '上级单位填全称或简称，须已登记，或写在同一文件更靠前的行（系统按顺序创建）；留空为顶级单位。'}
+    </div>
+    <div class="set-row" style="flex-wrap:wrap;gap:10px;margin-top:10px">
+      <button class="btn sm" id="bt-tpl">下载模板</button>
+      <button class="btn sm" id="bt-pick">选择 Excel 文件</button>
+      <input type="file" id="bt-file" accept=".xlsx,.xlsm,.xls" style="display:none">
+      <span class="muted" id="bt-name" style="font-size:12px">未选择文件</span>
+    </div>
+    <div class="err" style="color:var(--danger);font-size:12px;min-height:18px;margin-top:6px" id="bt-err"></div>
+    <div id="bt-preview" style="margin-top:8px"></div>
+  </div>`);
+  const err = $('#bt-err', body);
+  const pv = $('#bt-preview', body);
+  const fileInput = $('#bt-file', body);
+
+  function renderPreview() {
+    if (!state.rows.length) {
+      pv.innerHTML = '<div class="empty">请先选择 Excel 文件进行预览</div>';
+      return;
+    }
+    const head = cols.map((c) => `<th style="white-space:nowrap">${esc(c)}</th>`).join('');
+    const rows = state.rows.map((r) => {
+      const d = r.data || {};
+      const cells = isUser
+        ? [d.username, d.name, d.role, d.unit, d.password && d.password !== '123456' ? '••••••' : '默认 123456']
+        : [d.name, d.shortName, d.parentName, d.code];
+      const status = r.ok
+        ? '<span class="tag g">可导入</span>'
+        : '<span class="tag n">跳过</span>';
+      return `<tr${r.ok ? '' : ' style="opacity:.66"'}><td class="mono">${r.line}</td>`
+        + cells.map((c) => `<td>${esc(c == null ? '' : String(c))}</td>`).join('')
+        + `<td>${status}${r.ok ? '' : `<div style="color:var(--danger);font-size:11px;margin-top:3px;max-width:220px">${esc((r.errors || []).join('；'))}</div>`}</td></tr>`;
+    }).join('');
+    pv.innerHTML = `<div class="muted" style="font-size:12px;margin-bottom:6px">
+        ${esc(state.fileName)} ｜ 表头第 ${state.headerRow} 行 ｜ 共 <b>${state.total}</b> 行，
+        可导入 <b>${state.valid}</b> 行，跳过 <b>${state.total - state.valid}</b> 行
+      </div>
+      <div class="tbl-wrap" style="max-height:320px;overflow:auto"><table class="tbl">
+        <thead><tr><th>行号</th>${head}<th>状态</th></tr></thead>
+        <tbody>${rows}</tbody>
+      </table></div>`;
+  }
+
+  on($('#bt-tpl', body), 'click', async () => {
+    try {
+      await downloadAuth('/api/batch-template?kind=' + kind,
+        isUser ? '批量新增用户模板.xlsx' : '批量新增单位模板.xlsx');
+      toast('模板已下载', 'ok');
+    } catch (e) { err.textContent = e.message; }
+  });
+  on($('#bt-pick', body), 'click', () => fileInput.click());
+  on(fileInput, 'change', async () => {
+    const f = fileInput.files[0];
+    if (!f) return;
+    err.textContent = '';
+    $('#bt-name', body).textContent = f.name;
+    pv.innerHTML = '<div class="empty">解析中…</div>';
+    try {
+      const buf = await f.arrayBuffer();
+      const bytes = new Uint8Array(buf);
+      let bin = '';
+      const CH = 0x8000;
+      for (let i = 0; i < bytes.length; i += CH) bin += String.fromCharCode.apply(null, bytes.subarray(i, i + CH));
+      const r = await API.post('/api/' + kind + '/batch', { fileName: f.name, content: btoa(bin) });
+      state.rows = r.rows || [];
+      state.total = r.total || 0;
+      state.valid = r.valid || 0;
+      state.headerRow = r.headerRow || 1;
+      state.fileName = f.name;
+      renderPreview();
+    } catch (e) {
+      pv.innerHTML = '';
+      err.textContent = e.message;
+    }
+  });
+  renderPreview();
+
+  modal({
+    title: isUser ? '批量新增用户' : '批量新增单位',
+    bodyNode: body, size: 'wide',
+    buttons: [
+      { text: '取消' },
+      {
+        text: '确认导入', cls: 'pri', onClick: async (close) => {
+          const usable = state.rows.filter((r) => r.ok).map((r) => r.data);
+          if (!usable.length) { err.textContent = '没有可导入的行，请先选择文件并检查校验结果'; return; }
+          if (state.busy) return;
+          state.busy = true;
+          try {
+            const r = await API.post('/api/' + kind + '/batch', { rows: usable });
+            if (r.failed && r.failed.length) {
+              toast(`已新增 ${r.created} 条，失败 ${r.failed.length} 条`, 'err');
+              err.textContent = '失败明细：' + r.failed.map((x) => `第${x.line}行 ${x.name}：${x.reason}`).join('；');
+            } else {
+              toast(`已新增 ${r.created} 条`, 'ok');
+              close();
+              await Session.loadOptions(true).catch(() => {});
+              done && done();
+            }
+          } catch (e) { err.textContent = e.message; }
+          finally { state.busy = false; }
+        },
+      },
+    ],
+  });
+}
+
 /* ------------------------------ 用户管理 ------------------------------ */
 
 Pages.users = {
@@ -47,6 +172,9 @@ Pages.users = {
 
     const add = h('<button class="btn pri sm">＋ 新增用户</button>');
     on(add, 'click', () => editUser(null, load));
+    const batch = h('<button class="btn sm">⇪ 批量新增用户</button>');
+    on(batch, 'click', () => batchDialog('users', load));
+    $('.acts', wrap).appendChild(batch);
     $('.acts', wrap).appendChild(add);
 
     async function load() {
@@ -186,10 +314,45 @@ Pages.units = {
     const box = $('.tbl-wrap', wrap);
     let rows = [];
 
+    const canOrder = Session.isSysAdmin();
     const add = h('<button class="btn pri sm">＋ 新增单位</button>');
     on(add, 'click', () => editUnit(null, rows, load));
-    $('.acts', wrap).appendChild(h('<span class="muted" style="font-size:11.5px;margin-right:10px">▲▼ 调整同级顺序，左侧单位树同步刷新</span>'));
+    const batch = h('<button class="btn sm">⇪ 批量新增单位</button>');
+    on(batch, 'click', () => batchDialog('units', load));
+    if (canOrder) {
+      const save = h('<button class="btn pri sm">💾 保存序号设置</button>');
+      on(save, 'click', () => saveSeq());
+      $('.acts', wrap).appendChild(h('<span class="muted" style="font-size:11.5px;margin-right:10px">序号在同一上级内生效；改完点「保存序号设置」，单位树与报告参数同步更新（▲▼ 会把同级序号重排为 1、2、3…）</span>'));
+      $('.acts', wrap).appendChild(save);
+    } else {
+      $('.acts', wrap).appendChild(h('<span class="muted" style="font-size:11.5px;margin-right:10px">序号由系统管理员设置；▲▼ 调整同级顺序</span>'));
+    }
+    $('.acts', wrap).appendChild(batch);
     $('.acts', wrap).appendChild(add);
+
+    /** 系统管理员：录入的每个序号原样保存为 sort，各处按 sort 升序排 */
+    async function saveSeq() {
+      const ins = $$('[data-seq]', box);
+      if (!ins.length) { toast('单位列表尚未加载完成', 'err'); return; }
+      const orders = [];
+      for (const n of ins) {
+        const raw = String(n.value).trim();
+        const seq = Number(raw);
+        n.classList.remove('bad');
+        if (raw === '' || !Number.isInteger(seq) || seq < 0 || seq > 999999) {
+          n.classList.add('bad'); n.focus();
+          toast('序号请填 0 ~ 999999 的整数', 'err');
+          return;
+        }
+        orders.push({ id: n.dataset.seq, seq });
+      }
+      try {
+        const r = await API.post('/api/units/order', { orders });
+        await load();                     // 内部会 Scope.refresh() + renderUnitTree()
+        await Session.loadOptions(true);  // 单位下拉等一并更新
+        toast(`序号已保存：共 ${r.total} 个单位，更新 ${r.updated} 个；单位树与报告参数已同步`, 'ok');
+      } catch (e) { toast(e.message, 'err'); }
+    }
 
     async function load() {
       box.innerHTML = '<div class="empty">加载中…</div>';
@@ -244,7 +407,7 @@ Pages.units = {
       };
       walk('', 0);
 
-      const tbl = h(`<table class="tbl"><thead><tr><th style="width:52px">序</th><th>单位全称</th><th>单位简称</th><th>上级单位</th><th>代码</th>
+      const tbl = h(`<table class="tbl"><thead><tr><th style="width:88px" title="同一上级下按此序号升序排列，可跳号；由系统管理员录入并保存">序号</th><th>单位全称</th><th>单位简称</th><th>上级单位</th><th>代码</th>
         <th class="right">本单位</th><th class="right">含下级</th><th class="right">操作</th></tr></thead><tbody></tbody></table>`);
       const tb = $('tbody', tbl);
       ordered.forEach(({ u, depth, sib, sibCount }, i) => {
@@ -256,7 +419,9 @@ Pages.units = {
           ? `<span class="link" data-dn="${u.id}" title="下移（同级第 ${sib + 1} → ${sib + 2} 位）">▼</span>`
           : '<span class="muted" title="已是同级最后一个">▼</span>';
         tb.appendChild(h(`<tr>
-          <td class="muted mono">${i + 1}</td>
+          <td>${canOrder
+            ? `<input class="inp seq-inp" type="number" min="0" max="999999" step="1" data-seq="${esc(u.id)}" value="${Number(u.sort) || 0}" title="同级单位内按此序号升序">`
+            : `<span class="muted mono">${Number(u.sort) || 0}</span>`}</td>
           <td style="padding-left:${10 + depth * 16}px">${depth ? '<span class="muted">└ </span>' : ''}${esc(u.name)}${hasKid ? ' <span class="tag n">上级</span>' : ''}</td>
           <td>${esc(u.shortName || u.name)}</td>
           <td class="muted">${esc(u.parentName || '—（顶级单位）')}</td>

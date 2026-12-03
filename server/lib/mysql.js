@@ -30,7 +30,10 @@ const DEFAULT_CONFIG = {
   database: DEFAULT_DB,
   charset: 'utf8mb4',
   waitForConnections: true,
-  connectionLimit: 10,
+  // 60 用户并发压测（2026-11-08）显示 10 条连接会让读请求排队到 P95 161ms；
+  // 提到 20 以留出余量，MySQL/MariaDB 默认 max_connections=151 仍绰绰有余。
+  // 部署时也可在 data/dbconfig.json 或按环境调整（配置优先于这里的默认值）。
+  connectionLimit: 20,
   queueLimit: 0,
   connectTimeout: 10000,
   enableKeepAlive: true,
@@ -59,7 +62,7 @@ const NUMERIC_COLUMNS = new Set([
 ]);
 const DATE_COLUMNS = new Set(['use_date', 'acquire_date']);
 const DATETIME_COLUMNS = new Set([
-  'created_at', 'updated_at', 'last_login_at', 'uploaded_at', 'ts', 'geo_at',
+  'created_at', 'updated_at', 'last_login_at', 'uploaded_at', 'ts', 'geo_at', 'decided_at',
 ]);
 
 /**
@@ -208,6 +211,13 @@ function camelizeRow(row) {
     }
     out[ck] = v;
   }
+  // 房龄自动计算：有「取得日期」就按当前时间算出整年房龄，覆盖库里存储的 age。
+  // 这样房龄随日期自动增长，不需要重导入 / 手工改库；无取得日期时保留原 age 值兜底，
+  // 兼容历史数据。db.query（列表/详情/导出/报告）与 stats 的 SQL 表达式口径一致。
+  if ('acquireDate' in out) {
+    const auto = time.ageFromDate(out.acquireDate);
+    if (auto !== null) out.age = auto;
+  }
   return out;
 }
 
@@ -256,7 +266,7 @@ function limitsOf(table) { return limitCache.get(table) || {}; }
 
 /** 启动时预加载常用表的长度上限，避免第一次写入才去查 information_schema */
 async function loadLimits(tables) {
-  const list = tables || ['assets', 'units', 'users', 'images', 'logs', 'settings'];
+  const list = tables || ['assets', 'units', 'users', 'images', 'logs', 'settings', 'change_requests', 'change_request_files'];
   await Promise.all(list.map((t) => columnLimits(t).catch(() => {})));
   return limitCache.size;
 }

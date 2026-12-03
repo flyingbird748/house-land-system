@@ -144,6 +144,7 @@ const MapPage = {
       </div>
     </div>`);
     root.appendChild(page);
+    setupAssetSidePanel(page, 'map');
 
     const kw = $('#mp-kw', page);
     let t;

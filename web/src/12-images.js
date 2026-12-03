@@ -5,7 +5,7 @@
  * ============================================================ */
 
 const Img = {
-  MAX_COUNT: 3,
+  MAX_COUNT: 9,
   MAX_SIZE: 2 * 1024 * 1024,
   LABELS: ['正面', '侧面', '室内', '其他'],
   ACCEPT: '.jpg,.jpeg,.png,.gif,.webp,image/jpeg,image/png,image/gif,image/webp',
@@ -105,7 +105,7 @@ const Img = {
 
     const head = h(`<div style="display:flex;align-items:center;gap:8px;margin-bottom:8px">
       <div style="font-weight:600;font-size:12.5px">房产图片</div>
-      <span class="muted" style="font-size:11.5px">最多 ${Img.MAX_COUNT} 张，单张 ≤ 2MB（正面 / 侧面 / 室内）</span>
+      <span class="muted" style="font-size:11.5px">最多 ${Img.MAX_COUNT} 张，单张 ≤ 2MB（正面 / 侧面 / 室内 / 其他，标签可改）</span>
       <div class="spacer"></div>
       <span class="muted" style="font-size:11.5px">${list.length} / ${Img.MAX_COUNT}</span>
     </div>`);
@@ -206,9 +206,11 @@ const Img = {
   thumbRow(assetId, images) {
     const list = (images || []).slice(0, Img.MAX_COUNT);
     if (!list.length) return '';
-    const picks = list.length === 1
-      ? list
-      : (Img.LABELS.map((l) => list.find((x) => x.label === l)).filter(Boolean).concat(list.filter((x) => Img.LABELS.indexOf(x.label) < 0))).slice(0, 3);
+    // 按标签优先级排序后取前 3 张；不能按 LABELS 逐个 find，否则同标签的多张图会被漏掉
+    const picks = list.slice().sort((a, b) => {
+      const ai = Img.LABELS.indexOf(a.label), bi = Img.LABELS.indexOf(b.label);
+      return (ai < 0 ? 99 : ai) - (bi < 0 ? 99 : bi);
+    }).slice(0, 3);
     // 浮卡是悬停才渲染的，这里不能用 loading=lazy，否则第一帧会是空白
     return `<div class="pv-imgs">${picks.map((im) => `<span class="pv-img"><img src="${Img.url(assetId, im.id)}" alt="${esc(im.label || '图片')}"><b>${esc(im.label || '图片')}</b></span>`).join('')}</div>`;
   },

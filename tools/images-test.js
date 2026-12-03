@@ -2,7 +2,7 @@
 /**
  * 房产图片接口测试 —— 纯 HTTP
  * 覆盖：上传 / 列表 / 改标签 / 删除 / raw 直链（含 ?token=）/ 批量索引 /
- *       数量上限 3 张 / 单张 2MB 上限 / 伪造 mime 被拒 / 越权 403 / 删除资产连带清理。
+ *       数量上限 9 张 / 单张 2MB 上限 / 伪造 mime 被拒 / 越权 403 / 删除资产连带清理。
  *
  * 运行：node tools/images-test.js（需后端 http://127.0.0.1:8789）
  */
@@ -82,7 +82,7 @@ const post = (assetId, token, body) => api('POST', '/api/assets/' + assetId + '/
   let r2 = await post(aid, T, { name: 'side.jpg', label: '侧面', data: JPG_HEAD.toString('base64') });
   check('上传第 2 张（JPEG）', r2.status === 200 && r2.data.image.mime === 'image/jpeg', r2.data);
 
-  /* ---------- 单张 2MB 上限（要先于「凑满 3 张」，否则先被数量拦截） ---------- */
+  /* ---------- 单张 2MB 上限（要先于「凑满 9 张」，否则先被数量拦截） ---------- */
   const tooBig = bigImage(JPG_HEAD, 2 * 1024 * 1024 + 1024);
   let rb = await post(aid, T, { name: 'big.jpg', label: '其他', data: tooBig.toString('base64') });
   check('超过 2MB 被拒（400）', rb.status === 400, rb.data);
@@ -98,17 +98,23 @@ const post = (assetId, token, body) => api('POST', '/api/assets/' + assetId + '/
   let r3 = await post(aid, T, { name: 'indoor.webp', label: '室内', data: WEBP.toString('base64') });
   check('上传第 3 张（WebP）', r3.status === 200 && r3.data.image.mime === 'image/webp', r3.data);
 
-  /* ---------- 数量上限 ---------- */
+  /* ---------- 数量上限：第 4~9 张可传，第 10 张被拒 ---------- */
+  let filled = 3;
+  for (let i = 4; i <= 9; i++) {
+    const ri = await post(aid, T, { name: 'p' + i + '.png', label: '其他', data: PNG_1PX.toString('base64') });
+    if (ri.status === 200) filled++;
+  }
+  check('第 4~9 张均可上传（凑满 9 张）', filled === 9, filled);
   let r4 = await post(aid, T, { name: 'x.png', label: '其他', data: PNG_1PX.toString('base64') });
-  check('第 4 张被拒（400）', r4.status === 400, r4.data);
-  check('提示写明最多 3 张', /最多 3 张/.test(r4.data.error || ''), r4.data.error);
+  check('第 10 张被拒（400）', r4.status === 400, r4.data);
+  check('提示写明最多 9 张', /最多 9 张/.test(r4.data.error || ''), r4.data.error);
 
   /* ---------- 列表 ---------- */
   let rl = await api('GET', '/api/assets/' + aid + '/images', undefined, T);
   const imgs = rl.data.images || [];
-  check('列表返回 3 张', imgs.length === 3, imgs.length);
-  check('列表含上限信息（max=3 / maxSize）', rl.data.max === 3 && rl.data.maxSize === 2 * 1024 * 1024, [rl.data.max, rl.data.maxSize]);
-  check('标签按 正面/侧面/室内 记录', imgs.map((x) => x.label).join(',') === '正面,侧面,室内', imgs.map((x) => x.label));
+  check('列表返回 9 张', imgs.length === 9, imgs.length);
+  check('列表含上限信息（max=9 / maxSize）', rl.data.max === 9 && rl.data.maxSize === 2 * 1024 * 1024, [rl.data.max, rl.data.maxSize]);
+  check('前三张标签按 正面/侧面/室内 记录', imgs.slice(0, 3).map((x) => x.label).join(',') === '正面,侧面,室内', imgs.slice(0, 3).map((x) => x.label));
   check('列表不暴露磁盘路径', imgs.every((x) => x.file === undefined), imgs.map((x) => x.file));
 
   /* ---------- raw 直链 ---------- */
@@ -128,7 +134,7 @@ const post = (assetId, token, body) => api('POST', '/api/assets/' + assetId + '/
 
   /* ---------- 批量索引 ---------- */
   let rg = await api('GET', '/api/images?ids=' + aid + ',' + target.id, undefined, T);
-  check('批量索引按资产分组', (rg.data.map || {})[aid] && rg.data.map[aid].length === 3, Object.keys(rg.data.map || {}));
+  check('批量索引按资产分组', (rg.data.map || {})[aid] && rg.data.map[aid].length === 9, Object.keys(rg.data.map || {}));
   check('批量索引不含未传的资产', Object.keys(rg.data.map || {}).length <= 2, Object.keys(rg.data.map || {}));
 
   /* ---------- 改标签 ---------- */
@@ -166,7 +172,7 @@ const post = (assetId, token, body) => api('POST', '/api/assets/' + assetId + '/
   let rd = await api('DELETE', '/api/assets/' + aid + '/images/' + id1, undefined, T);
   check('删除图片成功', rd.status === 200, rd.data);
   rl = await api('GET', '/api/assets/' + aid + '/images', undefined, T);
-  check('删除后剩 2 张', (rl.data.images || []).length === 2, (rl.data.images || []).length);
+  check('删除后剩 8 张', (rl.data.images || []).length === 8, (rl.data.images || []).length);
   check('磁盘文件已同步删除', !fs.existsSync(path.join(DATA_DIR, 'images', aid, id1 + '.png')), id1);
 
   /* ---------- 删除资产连带清理 ---------- */
